@@ -7,7 +7,8 @@
 //     +0x0e0 accountProgress -> st.player.AccountProgress
 //       +0x0a8 collection    -> st.player.Collection
 //         mounts / gliders / pets / gears / toys / emotes
-//       +0x0b8 bank, +0x0c0 bankEquipment
+//       bankTabs -> st.player.BankTab, one per tab
+//         bank / bankEquipment / bankNbSlots
 //
 // Every offset comes from offsets.gen.h, generated out of the game's own
 // bytecode. Every dereference is validated (see hl_runtime.cpp). The Hero
@@ -77,6 +78,61 @@ std::vector<std::string> decode_proxy_list(void* collection, uint32_t field) {
         if (!s.empty()) out.push_back(std::move(s));
     }
     return out;
+}
+
+// A bank past this many tabs is a bad read of a repointed array, not a rich
+// account: the list is as long as Const.Hero.BankTabPrice, a handful.
+constexpr int32_t kBankTabMax = 64;
+
+// The bank's tabs, in order. AccountProgress.bankTabs is a proxied array of
+// st.player.BankTab, and each tab holds what the account itself used to:
+// `bank`, `bankEquipment` and `bankNbSlots`. HeroData.applyTo fills the list
+// out to its full length with empty tabs, so the ones nobody has bought are in
+// here too - with no slots and nothing in them, which is why walking all of
+// them and walking the first `nbBanks` come to the same thing.
+//
+// Every element is checked by class name before it is handed over, so a list
+// that turns out to hold something else yields no tabs rather than a walk
+// through the wrong layout. Returns how many tabs were visited, or -1 when
+// the list itself could not be read.
+template <typename F>
+int for_each_bank_tab(void* account_progress, F fn) {
+    void* proxy = read_ptr(account_progress,
+                           off::st_player_AccountProgress::bankTabs);
+    void* elems = nullptr;
+    int32_t count = 0;
+    if (!proxy || !read_proxy_array(proxy, &elems, &count)) return -1;
+    if (count > kBankTabMax) count = kBankTabMax;
+    int seen = 0;
+    for (int32_t i = 0; i < count; i++) {
+        void* tab = read_ptr(elems, (uint32_t)(i * 8));
+        if (!obj_is(tab, "st.player.BankTab")) continue;
+        seen++;
+        fn(tab);
+    }
+    return seen;
+}
+
+// One tab's bought slots. A count past this is not a count.
+int32_t bank_tab_slots(void* tab) {
+    const int32_t n = read_i32(tab, off::st_player_BankTab::bankNbSlots);
+    return (n < 0 || n > 4096) ? 0 : n;
+}
+
+// True when `obj` is a live object whose class is `name` or derives from it.
+// The walk is hl_type -> hl_type_obj -> super, the same links the App.inst
+// walk further down already rests on, and it is bounded so a bad read cannot
+// spin here.
+bool obj_extends(const void* obj, const char* name) {
+    void* type = obj ? read_ptr(obj, 0) : nullptr;
+    for (int hop = 0; type && hop < 16; hop++) {
+        const int32_t kind = read_i32(type, hlrt::type_kind);
+        if (kind != hlrt::HOBJ && kind != hlrt::HSTRUCT) return false;
+        if (obj_class_name_of_type(type) == name) return true;
+        void* tobj = read_ptr(type, hlrt::type_obj);
+        type = tobj ? read_ptr(tobj, hlrt::obj_super) : nullptr;
+    }
+    return false;
 }
 
 }  // namespace
@@ -399,6 +455,13 @@ bool reader_read_runes(RuneState* out) {
     return true;
 }
 
+namespace {
+// What Progress.activities maps an activity id to: Progress.getActivityState
+// returns exactly this class out of `activities.map.get(id)`.
+const char kActivityRecord[] =
+    "hxbit.ObjProxy_a353114892d93ff370554d67c84bde2b";
+}  // namespace
+
 bool reader_read_completion(CompletionState* out) {
     *out = {};
     void* hero = reader_hero();
@@ -432,10 +495,30 @@ bool reader_read_completion(CompletionState* out) {
     // Activities: a dungeon, a rift, a camp. This one says outright whether
     // it has ever been finished, which is the question a one-time source
     // asks - `lastCompletion` is for the repeatable ones' cooldowns.
+    //
+    // The record's class is checked, where the others here are not. Its name
+    // is a hash of its shape and it has already moved once - heroic dungeons
+    // added a field and renamed it - so a value that is not the class these
+    // offsets were generated for is a layout nobody has looked at. Finished
+    // activities then go unreported, and the log says which class turned up.
     entries.clear();
     if (walk(off::st_player_Progress::activities, &entries)) {
-        namespace act = off::hxbit_ObjProxy_OcompletedOnce_Bool_lastCompletion_Float;
+        namespace act = off::hxbit_ObjProxy_a353114892d93ff370554d67c84bde2b;
         for (const auto& e : entries) {
+            if (!e.value) continue;
+            if (!obj_is(e.value, kActivityRecord)) {
+                static bool once = true;
+                if (once) {
+                    once = false;
+                    const std::string cls = obj_class_name(e.value);
+                    host_log("done: activity record %s is %s, not %s - "
+                             "finished activities are not reported",
+                             e.key.c_str(),
+                             cls.empty() ? "<not an object>" : cls.c_str(),
+                             kActivityRecord);
+                }
+                break;
+            }
             uint8_t once = 0;
             read(e.value, act::completedOnce, &once);
             if (once) out->done.push_back(e.key);
@@ -492,12 +575,13 @@ void reader_probe_completion() {
         std::vector<MapEntry> ae;
         if (obj_is(am, "haxe.ds.StringMap") && read_string_map(am, &ae)) {
             namespace act =
-                off::hxbit_ObjProxy_OcompletedOnce_Bool_lastCompletion_Float;
+                off::hxbit_ObjProxy_a353114892d93ff370554d67c84bde2b;
             std::string line;
             int n = 0;
             for (const auto& e : ae) {
                 uint8_t once = 0;
-                read(e.value, act::completedOnce, &once);
+                if (obj_is(e.value, kActivityRecord))
+                    read(e.value, act::completedOnce, &once);
                 line += "  " + e.key + (once ? "=done" : "=open");
                 if (++n % 6 == 0) {
                     host_log("act:%s", line.c_str());
@@ -654,7 +738,10 @@ bool reader_read_collection(Collection* out) {
     out->gears   = decode_proxy_list(col, off::st_player_Collection::gears);
     out->toys    = decode_proxy_list(col, off::st_player_Collection::toys);
     out->emotes  = decode_proxy_list(col, off::st_player_Collection::emotes);
-    out->bank_slots = read_i32(ap, off::st_player_AccountProgress::bankNbSlots);
+    // The slots bought, which now live on the tabs rather than on the account.
+    for_each_bank_tab(ap, [&](void* tab) {
+        out->bank_slots += bank_tab_slots(tab);
+    });
     out->valid = true;
     return true;
 }
@@ -680,6 +767,36 @@ int32_t rarity_index(void* str_obj) {
     return -1;
 }
 
+// Diagnostics are one-shot per source: this walk is several links deep and a
+// silent zero says nothing about which link broke.
+bool g_item_diag = true;
+
+// A CastleDB id out of a String field - letters, digits and underscores,
+// which is all a skill or attribute id is ever made of. A null field is the
+// game's own "none" and comes back empty without comment. Anything else that
+// is not an id is a field that is not where the offsets say, and text of that
+// kind would also break the JSON it is headed for: it comes back empty too,
+// and the log names what was there, once.
+std::string read_id(void* str_obj, const char* what) {
+    if (!str_obj) return {};
+    const bool is_string = obj_class_name(str_obj) == "String";
+    std::string s = is_string ? read_hx_string(str_obj) : std::string();
+    if (is_string && s.empty()) return {};
+    bool ok = is_string && s.size() <= 64;
+    for (char c : s)
+        if (!isalnum((unsigned char)c) && c != '_') ok = false;
+    if (ok) return s;
+    static bool once = true;
+    if (once) {
+        once = false;
+        host_log("items: %s holds %s, which is not an id - left out of the "
+                 "dump", what,
+                 is_string ? ("'" + s.substr(0, 48) + "'").c_str()
+                           : "something that is not a String");
+    }
+    return {};
+}
+
 bool read_item(void* obj, const char* source, Item* out) {
     if (!obj) return false;
     std::string cls = obj_class_name(obj);
@@ -702,12 +819,53 @@ bool read_item(void* obj, const char* source, Item* out) {
     // Uninitialised slots report absurd values; clamp rather than propagate.
     if (out->level < 0 || out->level > 999) out->level = 0;
     if (out->upgrade < 0 || out->upgrade > 99) out->upgrade = 0;
+
+    // Infusion and the item flags, for gear only. Both infusion fields are
+    // declared on st.item.Gear and sit past the end of a plain st.Item, so
+    // reading them off a potion would be reading whatever the allocator put
+    // next. The class is tested by walking its supers rather than by name,
+    // for the reason the loadout walk gives: a subclass must not skip it.
+    out->gear = obj_extends(obj, "st.item.Gear");
+    if (out->gear) {
+        out->infusion =
+            read_id(read_ptr(obj, off::st_item_Gear::infusion), "infusion");
+        out->infusion_stat =
+            read_id(read_ptr(obj, off::st_item_Gear::infusionBonusStat),
+                    "infusionBonusStat");
+
+        // The game never leaves `flags` null - Item.getILevel dereferences
+        // it unchecked - so anything here that is not an EnumFlagsData is a
+        // failed read, and stays -1 rather than becoming "no flags set".
+        //
+        // So is a value with any bit past the second: st.ItemFlag has two
+        // constructors in the build these offsets were generated from, and
+        // the host refuses every other build, so a third bit is not a new
+        // flag - it is `value` not being where the offsets say.
+        void* flags = read_ptr(obj, off::st_Item::flags);
+        const bool is_flags = obj_is(flags, "hxbit.EnumFlagsData");
+        int32_t value = -1;
+        if (is_flags && read(flags, off::hxbit_EnumFlagsData::value, &value) &&
+            value >= 0 && value <= 3) {
+            out->flags = value;
+        } else {
+            static bool once = true;
+            if (once) {
+                once = false;
+                const std::string fc = obj_class_name(flags);
+                if (is_flags)
+                    host_log("items: %s flags read as 0x%x, which is more "
+                             "than Flawless|Prismatic - prismatic/flawless "
+                             "unread", kind.c_str(), value);
+                else
+                    host_log("items: %s flags at +0x%x is %s, not an "
+                             "hxbit.EnumFlagsData - prismatic/flawless unread",
+                             kind.c_str(), off::st_Item::flags,
+                             fc.empty() ? "<not an object>" : fc.c_str());
+            }
+        }
+    }
     return true;
 }
-
-// Diagnostics are one-shot per source: this walk is several links deep and a
-// silent zero says nothing about which link broke.
-bool g_item_diag = true;
 
 // Walks an hl.types.ArrayObj of item objects.
 void read_item_array(void* array_obj, const char* source,
@@ -874,11 +1032,31 @@ bool reader_read_inventories(Inventories* out) {
 
     // Account-wide: the bank is shared by every character, so anything here
     // counts as owned regardless of who deposited it.
-    read_item_array(read_ptr(ap, off::st_player_AccountProgress::bank),
-                    "bank", &out->bank);
-    read_item_array(read_ptr(ap, off::st_player_AccountProgress::bankEquipment),
-                    "bankEquipment", &out->bank_equipment);
-    out->bank_slots = read_i32(ap, off::st_player_AccountProgress::bankNbSlots);
+    //
+    // One pass per tab, appended in tab order, so the two lists come out the
+    // way they always did for an account with a single tab. The tabs nobody
+    // has bought are walked as well and contribute nothing: they exist, empty.
+    const int walked = for_each_bank_tab(ap, [&](void* tab) {
+        read_item_array(read_ptr(tab, off::st_player_BankTab::bank), "bank",
+                        &out->bank);
+        read_item_array(read_ptr(tab, off::st_player_BankTab::bankEquipment),
+                        "bankEquipment", &out->bank_equipment);
+        out->bank_slots += bank_tab_slots(tab);
+    });
+    // How many of those the account owns. This is the number the game's own
+    // bank window builds its tabs from (BankWindow.initTabs loops to nbBanks),
+    // so it is the one to hold against what is on screen.
+    out->bank_tabs = read_i32(ap, off::st_player_AccountProgress::nbBanks);
+    if (out->bank_tabs < 0 || out->bank_tabs > kBankTabMax) out->bank_tabs = 0;
+    if (g_item_diag) {
+        if (walked < 0)
+            host_log("items[bank]: AccountProgress.bankTabs did not read as "
+                     "a list - the bank is left empty");
+        else
+            host_log("items[bank]: %d tabs in the list, %d owned, %d slots "
+                     "bought across them", walked, out->bank_tabs,
+                     out->bank_slots);
+    }
 
     // Character-scoped: only the logged-in character exists in this process.
     out->character = read_hx_string(read_ptr(player, off::st_Player::name));
@@ -1132,9 +1310,31 @@ void write_inventory_json(const Inventories& inv, const std::string& character) 
             const Item& it = v[i];
             fprintf(f,
                     "%s\n    {\"kind\":\"%s\",\"level\":%d,\"upgrade\":%d,"
-                    "\"rarity\":%d,\"count\":%d,\"class\":\"%s\"}",
+                    "\"rarity\":%d,\"count\":%d,\"class\":\"%s\"",
                     i ? "," : "", it.kind.c_str(), it.level, it.upgrade,
                     it.rarity, it.count, it.cls.c_str());
+            // Gear carries four more keys, after the ones every reader of
+            // this file already knows - atlas_ui's own scanner among them,
+            // which looks keys up by name and is indifferent to what follows.
+            // `null` is "none" for the two ids and "could not be read" for
+            // the two flags; a flag is only ever true or false when the
+            // flags object itself read back.
+            if (it.gear) {
+                auto id = [&](const char* key, const std::string& s) {
+                    if (s.empty()) fprintf(f, ",\"%s\":null", key);
+                    else fprintf(f, ",\"%s\":\"%s\"", key, s.c_str());
+                };
+                auto flag = [&](const char* key, int32_t bit) {
+                    fprintf(f, ",\"%s\":%s", key,
+                            it.flags < 0 ? "null"
+                                         : (it.flags & bit) ? "true" : "false");
+                };
+                id("infusion", it.infusion);
+                id("infusionStat", it.infusion_stat);
+                flag("prismatic", 2);   // st.ItemFlag.Prismatic, constructor 1
+                flag("flawless", 1);    // st.ItemFlag.Flawless, constructor 0
+            }
+            fputc('}', f);
         }
         fprintf(f, "%s]%s\n", v.empty() ? "" : "\n  ", last ? "" : ",");
     };
@@ -1152,6 +1352,21 @@ void write_inventory_json(const Inventories& inv, const std::string& character) 
     host_log("inventory: %s bank=%zu bankEq=%zu equipped=%zu bags=%zu",
              safe.c_str(), inv.bank.size(), inv.bank_equipment.size(),
              inv.equipped.size(), inv.bags.size());
+
+    // What is worn, in the terms the infusion panel shows it, so the log can
+    // be held against the screen without opening the file.
+    int gear = 0, infused = 0, prismatic = 0, flawless = 0, unread = 0;
+    for (const Item& it : inv.equipped) {
+        if (!it.gear) continue;
+        gear++;
+        if (!it.infusion.empty()) infused++;
+        if (it.flags < 0) { unread++; continue; }
+        if (it.flags & 2) prismatic++;
+        if (it.flags & 1) flawless++;
+    }
+    host_log("inventory: %s wears %d gear pieces - %d infused, %d prismatic, "
+             "%d flawless, %d with unread flags", safe.c_str(), gear, infused,
+             prismatic, flawless, unread);
 }
 
 // GameApp is the application singleton: one instance, holding the game
@@ -1650,19 +1865,23 @@ std::string read_hx_string_u8(const void* str_obj) {
 // constructor's parameters land does not: hl_init_enum pads each one
 // individually and records it in the enum's construct table, which
 // gen-offsets.mjs does not emit. So the parameter slots below are probes, not
-// offsets. st.Channel's Player, Group and System each carry a single pointer,
-// and nothing reached through a probe is believed until obj_is has named the
-// class it points at. A probe that does not validate leaves the far end of a
+// offsets: where two pointers land after an int index, by that padding rule.
+//
+// st.Channel.Player carries two Strings now, the other player's uid and then
+// their name - Whispers.receiveMessage builds it as Player(sender,
+// senderName), and ChatBoxMessage.init draws parameter 1 as the name. Two
+// Strings cannot be told apart by class the way a Player and a Group could,
+// so the order is taken from the game and both slots must hold a String
+// before the second is believed. Anything else leaves the far end of a
 // whisper empty, which is the honest answer to a thing that cannot be read.
 constexpr uint32_t kEnumParamProbe[] = {0x10, 0x18};
 
-void* enum_param_obj(void* env, const char* cls) {
-    if (!env) return nullptr;
-    for (uint32_t probe : kEnumParamProbe) {
-        void* p = read_ptr(env, probe);
-        if (obj_is(p, cls)) return p;
-    }
-    return nullptr;
+std::string whisper_other(void* env) {
+    if (!env) return {};
+    void* uid = read_ptr(env, kEnumParamProbe[0]);
+    void* name = read_ptr(env, kEnumParamProbe[1]);
+    if (!obj_is(uid, "String") || !obj_is(name, "String")) return {};
+    return read_hx_string_u8(name);
 }
 
 // localStamp is Null<Float>, and genhl boxes that: the field holds a pointer
@@ -1690,8 +1909,8 @@ bool g_chat_diag = true;
 // counts what it got, and dropping an unreadable line would shift every later
 // index by one - an empty message says "this line was there and would not
 // read", which is the truth.
-void decode_chat_message(void* elem, void* hero, const std::string& me,
-                         ChatMessage* out) {
+void decode_chat_message(void* elem, const std::string& me,
+                         const std::string& my_uid, ChatMessage* out) {
     *out = {};
 
     std::vector<VirtualField> vf;
@@ -1709,7 +1928,7 @@ void decode_chat_message(void* elem, void* hero, const std::string& me,
     }
 
     std::string local_id;
-    void* sender = nullptr;
+    std::string sender_uid;
     for (const auto& f : vf) {
         if (!f.value_ptr) continue;
         if (f.name == "text") {
@@ -1720,7 +1939,26 @@ void decode_chat_message(void* elem, void* hero, const std::string& me,
             double s = 0;
             if (read_boxed_f64(f.value_ptr, f.kind, &s)) out->stamp = s;
         } else if (f.name == "sender") {
-            sender = read_ptr(f.value_ptr, 0);
+            // A structure of its own, { name, uid } - ChatClient.getSenderInfo
+            // builds one out of the st.Player - where this used to be the
+            // speaker's ent.Unit. So the name is in the message itself and no
+            // Hero has to be found. Null on a line nobody said.
+            void* sender = read_ptr(f.value_ptr, 0);
+            std::vector<VirtualField> sf;
+            if (sender && read_virtual_fields(sender, &sf)) {
+                for (const auto& g : sf) {
+                    if (!g.value_ptr || g.kind != hlrt::HOBJ) continue;
+                    void* s = read_ptr(g.value_ptr, 0);
+                    if (g.name == "name") out->sender = read_hx_string_u8(s);
+                    else if (g.name == "uid") sender_uid = read_hx_string_u8(s);
+                }
+            } else if (sender && g_chat_diag) {
+                g_chat_diag = false;
+                const std::string cls = obj_class_name(sender);
+                host_log("chat: a message's sender %p is %s, not a { name, "
+                         "uid } structure - senders are left blank", sender,
+                         cls.empty() ? "<not an object>" : cls.c_str());
+            }
         } else if (f.name == "channel") {
             // The field is declared st.Channel - ChatBoxMessage.init reads it
             // straight into an st.Channel register (ChatBox.hx:209) - so it is
@@ -1739,17 +1977,12 @@ void decode_chat_message(void* elem, void* hero, const std::string& me,
             if (!read(env, hlrt::venum_index, &idx)) continue;
             if (idx < kChatLocal || idx > kChatSystem) continue;
             out->channel = (ChatChannel)idx;
-            if (out->channel == kChatPlayer || out->channel == kChatSystem) {
-                void* p = enum_param_obj(env, "st.Player");
-                if (p)
-                    out->other =
-                        read_hx_string_u8(read_ptr(p, off::st_Player::name));
-            }
-            // Group is left alone deliberately. Its parameter is an st.Group,
-            // and st.Group has no name field among the generated offsets -
-            // only its player list - so there is nothing to put in `other`
-            // that would not be invented. The channel already says it was a
-            // group message.
+            if (out->channel == kChatPlayer) out->other = whisper_other(env);
+            // Group carries nothing now, and System a single String whose
+            // meaning nothing in the client spells out - ChatBoxMessage.init
+            // draws a System line without looking at it. So neither puts
+            // anything in `other`: there is nothing to put there that would
+            // not be invented.
         }
     }
 
@@ -1761,19 +1994,12 @@ void decode_chat_message(void* elem, void* hero, const std::string& me,
         out->text = local_id;
     }
 
-    if (obj_is(sender, "ent.Hero")) {
-        out->sender = read_hx_string_u8(read_ptr(sender, off::ent_Hero::name));
-    }
-    // Anything else leaves the sender empty. A null sender is a system line,
-    // and any other kind of ent.Unit has no name field in the generated
-    // offsets - only its unit id, which is not what anybody is called.
-
-    // Identity, not st.Player.isMe: that flag belongs to a Player object this
-    // walk never validated, and the sender is a Unit in any case. The pointer
-    // test settles it outright for anything received in this world instance;
-    // the name comparison covers the rest of the session, whose sender
-    // objects belong to worlds that have since been torn down.
-    out->mine = (sender && sender == hero) ||
+    // The game's own test for "I said this" is the uid: ChatBoxMessage.init
+    // compares the sender's against get_myPlayer().uid to choose between the
+    // two whisper headers. The name comparison stays as the fallback for a
+    // line whose uid did not read, as it was for a sender from a world since
+    // torn down.
+    out->mine = (!sender_uid.empty() && sender_uid == my_uid) ||
                 (!out->sender.empty() && out->sender == me);
 }
 
@@ -1790,8 +2016,34 @@ bool reader_read_chat(int32_t from, int32_t max, std::vector<ChatMessage>* out,
     if (!obj_is(player, "st.Player")) return false;
     void* client = read_ptr(player, off::st_Player::chatClient);
     if (!obj_is(client, "st.player.ChatClient")) return false;
-    void* hist = read_ptr(client, off::st_player_ChatClient::history);
-    if (!hist) return false;
+
+    // `history` is a static of ChatClient, so it is not in the instance: it
+    // is a field of the class-value object, reached from the instance's own
+    // type the way App.inst is reached from GameApp's - hl_type ->
+    // hl_type_obj -> global_value -> the slot -> `$ChatClient`. Both ends are
+    // checked by class, because this is four native links and one generated
+    // offset, and a wrong one of either must read as "no chat" rather than
+    // as an array to walk.
+    void* type = read_ptr(client, 0);
+    void* tobj = type ? read_ptr(type, hlrt::type_obj) : nullptr;
+    void* slot = tobj ? read_ptr(tobj, hlrt::obj_global) : nullptr;
+    void* statics = slot ? read_ptr(slot, 0) : nullptr;
+    void* hist = obj_is(statics, "st.player.$ChatClient")
+        ? read_ptr(statics, off::st_player__ChatClient::history) : nullptr;
+    if (!obj_is(hist, "hl.types.ArrayObj")) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            const std::string sc = obj_class_name(statics);
+            const std::string hc = obj_class_name(hist);
+            host_log("chat: ChatClient's statics read as %s and its history "
+                     "as %s, not st.player.$ChatClient holding an "
+                     "hl.types.ArrayObj - the chat window stays empty",
+                     sc.empty() ? "<not an object>" : sc.c_str(),
+                     hc.empty() ? "<not an object>" : hc.c_str());
+        }
+        return false;
+    }
 
     // Both of these used to go through read_i32, which cannot tell a length of
     // nought from a read that failed. That is not a cosmetic distinction here:
@@ -1816,15 +2068,16 @@ bool reader_read_chat(int32_t from, int32_t max, std::vector<ChatMessage>* out,
     static bool once = true;
     if (once) {
         once = false;
-        host_log("chat: ChatClient %p history at %p, %d lines already there",
-                 client, hist, len);
+        host_log("chat: $ChatClient %p history at %p, %d lines already there",
+                 statics, hist, len);
     }
 
     if (!out) return true;
-    // A `from` past the end is what a relog looks like from here: the client
-    // builds a new ChatClient with an empty history, so the caller's tail
-    // index outruns it. Being ahead is not a failure and must not read past
-    // the array - the caller sees `total` go backwards and resets.
+    // A `from` past the end is what going back to the main menu looks like
+    // from here: MenuApp.init calls ChatClient.resetHistory, which puts a new
+    // empty array in the static, so the caller's tail index outruns it. Being
+    // ahead is not a failure and must not read past the array - the caller
+    // sees `total` go backwards and resets.
     //
     // `max` is a bound, not a hint: nought or less asks for no messages, and
     // `total` has already been reported, so that is still success.
@@ -1840,11 +2093,13 @@ bool reader_read_chat(int32_t from, int32_t max, std::vector<ChatMessage>* out,
     // said.
     const std::string me =
         read_hx_string_u8(read_ptr(hero, off::ent_Hero::name));
+    const std::string my_uid =
+        read_hx_string_u8(read_ptr(player, off::st_Player::uid));
     void* elems = (uint8_t*)varr + hlrt::varray_data;
     out->reserve((size_t)(end - from));
     for (int32_t i = from; i < end; i++) {
         ChatMessage m;
-        decode_chat_message(read_ptr(elems, (uint32_t)(i * 8)), hero, me, &m);
+        decode_chat_message(read_ptr(elems, (uint32_t)(i * 8)), me, my_uid, &m);
         out->push_back(std::move(m));
     }
     return true;

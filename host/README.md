@@ -223,8 +223,8 @@ Two lessons worth keeping:
 | 2b | Post-patch update flow (`tools/update.mjs`) | **built, verified** |
 | 3a | Swap-chain observation via the factory wrapper | **built** |
 | 3b | D3D12 renderer: Present hook, PSO, font atlas, textured quads | **built, text verified in-game** |
-| 3c | Native Collection Atlas UI (`atlas_ui.cpp` + `input.cpp`) | **working in-game** — 1639 entries across 13 pages |
-| 4a | Navigator routes (`navigator.cpp`) + the Routes page (`routes.cpp`, `tools/gen-routes.mjs`) | **working in-game** — 69 routes, 1001 waypoints; the log has a route reached and cleared |
+| 3c | Native Collection Atlas UI (`atlas_ui.cpp` + `input.cpp`) | **working in-game** — 2510 entries across 13 pages |
+| 4a | Navigator routes (`navigator.cpp`) + the Routes page (`routes.cpp`, `tools/gen-routes.mjs`) | **working in-game** — 86 routes, 1280 waypoints; the log has a route reached and cleared |
 | 4b | Recent Loots (`loot.cpp`) | **built** — draws, but nothing in the log proves a diff landed |
 | 4c | Waypoints from the game's map (`mapwatch.cpp`) | **working in-game** — a map click became a waypoint |
 | 4d | Chat window and the `!!` command surface (`chat.cpp`, `tools/dis-hlcode.mjs`) | **working in-game** — scrollback, channels, timestamps and filters on screen; `!!help`, `!!ignore`/`!!unignore` and `!!link` all ran |
@@ -446,7 +446,7 @@ zone = Primevalley Island, Primevalley Coast +2 more
 ```
 
 `node tools/gen-routes.mjs` builds the generated set out of the game's own
-level tiles: **69 routes, 1001 waypoints** across 11 areas - world, recipe,
+level tiles: **86 routes, 1280 waypoints** across 13 areas - world, recipe,
 orb, vault and camp chests, secret orbs, and every ore and herb node - each
 grouped by the zone it was baked into. Waypoints come out in a greedy
 nearest-neighbour order so the file reads as a circuit; they ship as
@@ -485,7 +485,7 @@ inventory as loot on the next poll; and leaving the world drops the baseline
 entirely, so logging back in never arrives as a wall of text.
 
 Names, icons and rarity colours come from the atlas's own database through
-`atlas_ui_lookup` - one copy of 1639 entries, not two.
+`atlas_ui_lookup` - one copy of 2510 entries, not two.
 
 ### Weapon mastery
 
@@ -766,7 +766,7 @@ Data files, generated from your own game install:
 node tools/gen-atlas.mjs && node tools/gen-routes.mjs
 ```
 
-writes `farever-atlas.tsv` (1639 entries across thirteen categories),
+writes `farever-atlas.tsv` (2510 entries across thirteen categories),
 `farever-atlas-icons.dds` (a 2048px BC7 atlas repacked block-for-block from
 the game's 256px portrait mips — no image decoding anywhere) and
 `farever-routes.txt`, and copies all three next to `Farever.exe`. Re-run both
@@ -1069,15 +1069,16 @@ removed (`Copper Ore` → `CopperOre`), then that squashed form re-cased as
 CamelCase.
 
 **The name search is there because deriving an id from a name almost never
-works.** It reaches only **182 of the 1639** generated atlas entries — about
-one in nine. It holds for gathered materials, recipes and consumables, and for
-essentially nothing else: not one of the 428 appearances, 64 mounts, 73 pets,
-68 gliders or 37 weapons has an id a name derives, and only 7 of 252 creatures
-do. *Abyssal Shoulderplates* is `Shoulders_RManfish_FigAss`, and *Credence* is
+works.** It reaches only **385 of the 2510** generated atlas entries — about
+one in six. It holds for the odds and ends on the Misc page (155 of 188), for
+recipes (84 of 291), materials (55 of 141) and consumables (38 of 120), and
+for essentially nothing else: not one of the 95 mounts, 107 pets or 100
+gliders has an id a name derives, 760 of the 762 appearances do not, and only
+3 of 50 weapons and 9 of 347 creatures do. *Abyssal Shoulderplates* is `Shoulders_RManfish_FigAss`, and *Credence* is
 `Bow_Craft` — which is why `!!link Credence` found nothing in the first live
 run while the atlas's own search bar found it at once. An earlier version of
 this file said the ids *were* the display names with the spaces taken out; run
-the derivation over `farever-atlas.tsv` and it is false for about 89% of it.
+the derivation over `farever-atlas.tsv` and it is false for about 84% of it.
 The id still works as typed, and the atlas entry's detail panel prints it.
 
 `cmd_link` copies `"[" + info.name + "]"` — the display name, whichever of the

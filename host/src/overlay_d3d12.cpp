@@ -139,6 +139,23 @@ std::vector<DrawSeg> g_segs;
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 PresentFn g_present_orig = nullptr;
+// FMK_OVERLAY=passive: hooks installed, but every frame passes straight
+// through - no pipeline, no upload, no drawing. It separates "the hooks are in
+// the vtable" from "the overlay is doing work in them", which is one launch
+// instead of two builds when a crash has to be attributed to one or the other.
+LONG g_passive = 0;
+// FMK mode = probe: build the throwaway device, queue and swap chain exactly
+// as a normal install does, then release them - and patch nothing. It splits
+// "creating a second D3D12 device while the game's own driver is still coming
+// up" from "writing to the shared vtable", which passive cannot tell apart
+// because it does both.
+LONG g_probe_only = 0;
+// Set when a re-entrant Present made us restore slot 8 and step out of the
+// chain. The worker watches it and re-patches: the other hook installs itself
+// once, early, so a later attempt lands after it and the chain is linear.
+volatile LONG g_unhooked = 0;
+// The probe's vtable, kept so a retry does not need a second probe device.
+void** g_sc_vtbl = nullptr;
 
 using ResizeFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT,
                                              DXGI_FORMAT, UINT);
@@ -182,11 +199,33 @@ bool patch_vtable(void* obj, int index, void* fn, void** out_orig) {
     return true;
 }
 
+// The queue the PRESENTING thread submits on - the only one that is safe to
+// put the overlay's own command list on. See g_queue's note in hooked_present.
+thread_local ID3D12CommandQueue* t_last_direct_q = nullptr;
+LONG g_direct_queues_seen = 0;
+
 void STDMETHODCALLTYPE hooked_exec(ID3D12CommandQueue* q, UINT n,
                                    ID3D12CommandList* const* lists) {
+    if (q) {
+        D3D12_COMMAND_QUEUE_DESC qd = q->GetDesc();
+        if (qd.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+            t_last_direct_q != q) {
+            if (!t_last_direct_q) InterlockedIncrement(&g_direct_queues_seen);
+            t_last_direct_q = q;
+        }
+    }
     if (!g_queue && q) {
         D3D12_COMMAND_QUEUE_DESC d = q->GetDesc();
         if (d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            // Take a reference. This is the game's own queue, borrowed from a
+            // hook parameter, and we submit on it every frame for the rest of
+            // the process. Without a reference of our own the game is free to
+            // release it - which is exactly what it does when it tears down
+            // the loading-screen renderer and builds the world's - and the
+            // next ExecuteCommandLists lands on freed memory. That removes the
+            // device rather than faulting, so it surfaces as a GPU crash a
+            // long way from its cause, seconds after a level load.
+            q->AddRef();
             g_queue = q;
             host_log("overlay: command queue captured %p", (void*)q);
         }
@@ -739,6 +778,8 @@ int overlay_load_atlas(const char* path) {
 
 bool overlay_ready() { return g_ready; }
 void overlay_set_draw(DrawFn fn) { g_draw = fn; }
+void overlay_set_passive() { g_passive = 1; }
+void overlay_set_probe_only() { g_probe_only = 1; g_passive = 1; }
 
 bool overlay_frame_size(float* w, float* h) {
     const LONG fw = InterlockedCompareExchange(&g_frame_w, 0, 0);
@@ -760,9 +801,127 @@ IDXGISwapChain* g_game_sc = nullptr;
 HWND            g_game_hwnd = nullptr;
 volatile LONG   g_init_claim = 0;
 
+// Present re-enters, and the overlay must not draw when it does.
+//
+// This process has more than one thing sitting in front of DXGI: Streamline
+// loads before anything else touches it (`CreateDXGIFactory <- sl.common.dll`)
+// and this game ships sl.dlss_g.dll, frame generation, whose whole job is to
+// present frames the game did not ask for. Submitting our own command list on
+// the game's queue is what wakes that path. It presents; the shared vtable
+// sends that present back through this hook; we draw and submit again. Around
+// eleven kilobytes of stack a turn, and the thread has one megabyte.
+//
+// It surfaced as a HashLink "Stack overflow" against DX12Driver.hx:3386 - the
+// native present call - with a complete eighteen-frame Haxe stack underneath
+// it. Eighteen frames cannot fill a megabyte, which is what said the depth was
+// on this side of the boundary. Measured: depth 2, 8 and 64 inside a single
+// millisecond, all on one swap chain, starting in the same millisecond the
+// pipeline went ready, and 980 KB of headroom on the first present. It is not
+// a deep game stack and it is not a slow startup; it is a loop, and only our
+// own drawing closes it.
+//
+// So count the depth and draw on the outermost frame only. A nested present is
+// somebody else's interpolated frame - not ours to decorate even if it were
+// free - and declining it ends the recursion at two instead of at the stack
+// limit. One thread-local increment on a path that is already doing COM calls.
+// Which DLL owns an address. When two hooks in a process call each other, the
+// only question that matters is who the other one is, and the loader already
+// knows - so ask it rather than reasoning about who might have patched first.
+const char* module_of(const void* addr, char* buf, size_t n) {
+    HMODULE m = nullptr;
+    if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)addr, &m) && m) {
+        char path[MAX_PATH];
+        if (GetModuleFileNameA(m, path, MAX_PATH)) {
+            const char* slash = strrchr(path, '\\');
+            strncpy_s(buf, n, slash ? slash + 1 : path, _TRUNCATE);
+            return buf;
+        }
+    }
+    strncpy_s(buf, n, "<unknown>", _TRUNCATE);
+    return buf;
+}
+
+thread_local int t_present_depth = 0;
+struct PresentDepth {
+    PresentDepth()  { ++t_present_depth; }
+    ~PresentDepth() { --t_present_depth; }
+};
+
 HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain* sc, UINT interval,
                                          UINT flags) {
-    if (g_failed || !g_draw) return g_present_orig(sc, interval, flags);
+    // See t_present_depth. This has to come before the one-time init as well
+    // as before drawing: creating the pipeline submits too, so a nested frame
+    // is no safer to initialise from than it is to draw on.
+    // Re-entered. Some other interposer in this process hooks Present by
+    // detouring dxgi's own bytes and then re-dispatches through the swap
+    // chain's vtable rather than through the trampoline it saved. Steam's
+    // overlay does exactly this. Its hook calls ours, ours calls the real
+    // Present, the detour catches that and dispatches through the vtable
+    // again - and the slot is still us. Neither side is wrong on its own and
+    // neither can be fixed from here.
+    //
+    // So get out of the chain. Restoring the slot before calling onward means
+    // this very frame terminates: the detour's next dispatch reaches the real
+    // Present instead of us, everything unwinds, and the game presents. The
+    // overlay is gone until the worker puts it back, which is the right trade
+    // - a mod that quietly stops drawing is recoverable, and a game that dies
+    // on the loading screen is not.
+    PresentDepth depth;
+    if (t_present_depth > 1) {
+        if (sc && InterlockedExchange(&g_unhooked, 1) == 0) {
+            char who[64];
+            const void* ra = _ReturnAddress();
+            host_log("overlay: Present re-entered (depth=%d) from %s - it "
+                     "re-dispatches through the vtable, which is a loop with "
+                     "any vtable hook. Backing out of slot 8.",
+                     t_present_depth, module_of(ra, who, sizeof(who)));
+            void** vtbl = *(void***)sc;
+            DWORD old = 0;
+            if (VirtualProtect(&vtbl[8], sizeof(void*), PAGE_READWRITE, &old)) {
+                vtbl[8] = (void*)g_present_orig;
+                VirtualProtect(&vtbl[8], sizeof(void*), old, &old);
+                host_log("overlay: slot 8 restored; retrying later");
+            } else {
+                host_log("overlay: could not restore slot 8 - staying out");
+                g_failed = true;
+            }
+        }
+        return g_present_orig(sc, interval, flags);
+    }
+
+    if (g_failed || !g_draw || g_passive)
+        return g_present_orig(sc, interval, flags);
+
+    // Submit on the queue THIS thread submits on, not the first direct queue
+    // that happened to execute anything.
+    //
+    // hooked_exec latches the first DIRECT queue it sees, and at engine init
+    // that is whichever queue warms up shaders or uploads resources - not
+    // necessarily the one the swap chain presents on. A game may hold several
+    // direct queues. Putting our command list on the wrong one means our
+    // PRESENT -> RENDER_TARGET -> PRESENT barriers on the back buffer run on
+    // queue A while the game draws and presents the same back buffer on queue
+    // B, with nothing synchronising the two. That is an unsynchronised
+    // cross-queue hazard on a shared resource, which the driver is entitled to
+    // resolve by removing the device - and it does so whenever the frame is
+    // heavy enough for the two to actually overlap, which is why a menu
+    // survives it and a loaded world does not.
+    //
+    // The presenting thread's own last submission is the right answer: a
+    // renderer submits its frame and then presents it, on one thread and one
+    // queue. Prefer that, and say so once when it is not what we had.
+    if (t_last_direct_q && t_last_direct_q != g_queue) {
+        ID3D12CommandQueue* old = g_queue;
+        t_last_direct_q->AddRef();
+        g_queue = t_last_direct_q;
+        host_log("overlay: present thread submits on queue %p, but %p was "
+                 "latched first (%ld direct queues seen) - moving the overlay "
+                 "to the present thread's queue", (void*)t_last_direct_q,
+                 (void*)old, (long)g_direct_queues_seen);
+        if (old) old->Release();
+    }
 
     if (!g_ready) {
         // Only one presenter runs the one-time init at a time; anyone else
@@ -810,6 +969,23 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain* sc, UINT interval,
     }
 
     if (sc != g_game_sc) return g_present_orig(sc, interval, flags);
+
+    // Anything in this process can lose the device, us included. Once it is
+    // gone every command we record is wasted, and our submissions keep the
+    // game's own create-PSO-and-retry loop fed - which is what turns a lost
+    // device into a hang with no error on screen. Stand down for the session
+    // and name the reason, so the log says what happened instead of just
+    // stopping.
+    if (g_dev) {
+        const HRESULT rr = g_dev->GetDeviceRemovedReason();
+        if (FAILED(rr)) {
+            g_failed = true;
+            host_log("overlay: device removed (reason 0x%08lX) - overlay is "
+                     "off for the rest of this session; the game keeps "
+                     "running", (unsigned long)rr);
+            return g_present_orig(sc, interval, flags);
+        }
+    }
 
     IDXGISwapChain3* sc3 = nullptr;
     if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) {
@@ -975,6 +1151,7 @@ HRESULT STDMETHODCALLTYPE hooked_resize(IDXGISwapChain* sc, UINT count, UINT w,
 bool overlay_install() {
     if (g_ready || g_failed) return g_ready;
 
+
     // A message-only window is enough to create a swap chain against.
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1020,9 +1197,13 @@ bool overlay_install() {
             // frame bailed out of hooked_present in silence and the overlay
             // simply never appeared. That is the one failure worth naming
             // loudest, because everything else looks like it worked.
-            if (patch_vtable(queue, 10, (void*)&hooked_exec, (void**)&g_exec_orig))
+            if (g_probe_only)
+                host_log("overlay: mode = probe - queue created, slot 10 left "
+                         "alone");
+            else if (patch_vtable(queue, 10, (void*)&hooked_exec,
+                                  (void**)&g_exec_orig))
                 host_log("overlay: ExecuteCommandLists hooked");
-            else
+            else if (!g_probe_only)
                 host_log("overlay: ExecuteCommandLists (slot 10) could NOT be "
                          "hooked - the command queue will never be captured "
                          "and nothing will draw");
@@ -1047,16 +1228,28 @@ bool overlay_install() {
                 } else {
                     // Patch Present (slot 8) and ResizeBuffers (slot 13) -
                     // shared by the game's swap chain.
-                    if (patch_vtable(sc, 8, (void*)&hooked_present,
-                                     (void**)&g_present_orig)) {
-                        host_log("overlay: Present hooked via probe swap chain");
+                    if (g_probe_only) {
+                        host_log("overlay: mode = probe - probe device, queue "
+                                 "and swap chain were created and released, "
+                                 "and NO vtable was patched. If this run still "
+                                 "crashes, the patch is not the trigger.");
+                        ok = true;
+                    } else if (patch_vtable(sc, 8, (void*)&hooked_present,
+                                            (void**)&g_present_orig)) {
+                        char owner[64];
+                        g_sc_vtbl = *(void***)sc;
+                        host_log("overlay: Present hooked via probe swap chain "
+                                 "- saved orig=%p (%s)", (void*)g_present_orig,
+                                 module_of((void*)g_present_orig, owner,
+                                           sizeof(owner)));
                         ok = true;
                     } else {
                         host_log("overlay: Present (slot 8) could not be "
                                  "hooked");
                     }
-                    if (ok && patch_vtable(sc, 13, (void*)&hooked_resize,
-                                           (void**)&g_resize_orig)) {
+                    if (ok && !g_probe_only &&
+                        patch_vtable(sc, 13, (void*)&hooked_resize,
+                                     (void**)&g_resize_orig)) {
                         host_log("overlay: ResizeBuffers hooked");
                     }
                 }
@@ -1076,6 +1269,37 @@ bool overlay_install() {
         g_failed = true;
     }
     return ok;
+}
+
+bool overlay_unhooked() { return InterlockedCompareExchange(&g_unhooked, 0, 0) != 0; }
+
+// Put slot 8 back after a re-entrant Present forced us out of it. Worth doing
+// rather than giving up for the session: the same build on the same machine is
+// fine in one language and loops in another, which says the order the hooks
+// end up in is settled during startup and not fixed for all time. A later
+// attempt can land on the safe side of it. Re-reads the original from the slot
+// rather than trusting the one saved before, because whatever we are sharing
+// the slot with may have moved since.
+bool overlay_repatch() {
+    if (g_failed || !g_sc_vtbl) return false;
+    if (InterlockedCompareExchange(&g_unhooked, 0, 0) == 0) return false;
+    DWORD old = 0;
+    if (!VirtualProtect(&g_sc_vtbl[8], sizeof(void*), PAGE_READWRITE, &old))
+        return false;
+    g_present_orig = (PresentFn)g_sc_vtbl[8];
+    g_sc_vtbl[8] = (void*)&hooked_present;
+    VirtualProtect(&g_sc_vtbl[8], sizeof(void*), old, &old);
+    InterlockedExchange(&g_unhooked, 0);
+    return true;
+}
+
+void overlay_give_up() {
+    g_failed = true;
+    host_log("overlay: another Present hook in this process re-dispatches "
+             "through the vtable, and every attempt to share slot 8 with it "
+             "looped. Staying out: no overlay this session, and the game runs. "
+             "Launching outside Steam avoids it, since the injected overlay is "
+             "what re-dispatches.");
 }
 
 void* overlay_game_hwnd() {

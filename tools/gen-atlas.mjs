@@ -381,14 +381,57 @@ const UNIT_MINIBOSS = 1 << 5;
 // A table whose id says nothing about *where* - climb to its parents instead.
 const GENERIC_TABLE = /^(Humanoid|HumanoidWeights|Clothes|Scrolls|Gems|Bags|Potions|Leather|Debris|Ores|Plants|Soulstone|Scrap|Scrap_Rare|Empty_LootTable|WorldLootTest|.*Weights)$/;
 
+// Which unit a loot table belongs to, once the suffixes that are not part of
+// any unit id are taken off.
+//
+// `_LT2` is a second table on the same unit. `_HM` is a dungeon boss fought
+// on hard mode, which has no unit row of its own - Crabgantua_HM is just
+// Crabgantua - and sixteen of the game's seventeen _HM tables resolve once it
+// is stripped. Before this they resolved to nothing, so the label fell all
+// the way through to the id with its underscores swapped for spaces (which is
+// where "Crabgantua HM" in a tooltip came from) and, worse, targetsFor found
+// no unit to ask for a position, so the entry had nothing to click.
+function unitForTable(id) {
+  const direct = unitById.get(id);
+  if (direct) return { unit: direct, hard: false };
+  const lt = unitById.get(id.replace(/_?LT2$/, ''));
+  if (lt) return { unit: lt, hard: false };
+  if (/_HM$/.test(id)) {
+    const hm = unitById.get(id.replace(/_HM$/, ''));
+    if (hm) return { unit: hm, hard: true };
+  }
+  return { unit: null, hard: false };
+}
+
+// Tables that are the contents of a container item rather than a drop from
+// anything: `type: LootableContainer` carrying a `gainItem.lootTable`. The
+// table is then not a place at all - the place is wherever the container
+// comes from - so both the label and the targets defer to it. HM_Items is
+// the one that prompted this: nothing else in the data references it, so it
+// printed as "HM Items" and led nowhere, when what it means is the two Hero
+// Gear Caches.
+const containersByTable = new Map();
+for (const it of items) {
+  const t = it.props && it.props.gainItem && it.props.gainItem.lootTable;
+  if (!t) continue;
+  let arr = containersByTable.get(t);
+  if (!arr) containersByTable.set(t, (arr = []));
+  arr.push(it);
+}
+
 function tableLabel(id) {
-  const unit = unitById.get(id) || unitById.get(id.replace(/_?LT2$/, ''));
+  const { unit, hard } = unitForTable(id);
   if (unit) {
     const name = unit.texts?.name || unit.id;
-    if (unit.flags & UNIT_BOSS) return `world boss ${name}`;
-    if (unit.flags & UNIT_MINIBOSS) return `miniboss ${name}`;
-    return `${name} enemies`;
+    const how = hard ? ' on hard mode' : '';
+    if (unit.flags & UNIT_BOSS) return `world boss ${name}${how}`;
+    if (unit.flags & UNIT_MINIBOSS) return `miniboss ${name}${how}`;
+    return `${name} enemies${how}`;
   }
+  const held = containersByTable.get(id);
+  if (held && held.length)
+    return held.slice(0, 2)
+      .map((c) => cleanText(c.texts?.name || c.id)).join(' and ');
   let m;
   if ((m = id.match(/^Vault_Z(\d+)_(\d+)$/))) return `Vault of zone ${m[1]} (tier ${m[2]})`;
   if ((m = id.match(/^Ramburg_(\d+)$/))) return 'Ramburg';
@@ -456,6 +499,34 @@ for (const c of crafts) {
 
 const soldItems = new Set();
 const shopPoints = [];      // {item, vendor, x, y, z, zone}
+const vendorsByItem = new Map();   // item id -> Set of vendor display names
+const costByItem = new Map();      // item id -> what it costs, as text
+
+// A shop row's price. Most are gold; the hub vendors trade in their own
+// tokens, and "100 Badge of Glory" is the whole answer to where an item comes
+// from in a way that "sold by a merchant" never was.
+function costText(cost) {
+  if (!Array.isArray(cost) || !cost.length) return '';
+  return cost
+    .filter((c) => c && c.amount)
+    .map((c) => `${c.amount} ${String(c.kind || 'Gold')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .replace(/\bOf\b/g, 'of')}`)
+    .join(' + ');
+}
+
+// What to call whatever is selling this. Most stalls carry a localised name,
+// but the wandering merchants and the mount tamers carry only a prefab id,
+// and "WanderingMerchant_Npc_Azuram" is not a thing to print in a tooltip.
+function vendorName(props) {
+  const named = cleanText(props.texts?.name || '');
+  if (named) return named;
+  const base = String(props.id || 'Merchant')
+    .replace(/_(npc)(_\w+)?$/i, '')
+    .replace(/_\d+$/, '');
+  return base.replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim() ||
+         'Merchant';
+}
 const spawnPoints = [];     // {unit, unitGroup, x, y, z, zone}
 const activityOrbs = new Map();   // targetActivity id -> {x, y, z, zone}
 // Soulstone altars. Each one names the stone it consumes and the demon it
@@ -554,13 +625,49 @@ function scanWorld(pak, pathFilter) {
       // Shops carry their stock, and the element carries a display name.
       const stock = props.props && props.props.shop;
       if (Array.isArray(stock)) {
-        const vendor = cleanText(props.texts?.name || props.id || 'Merchant');
-        for (const row of stock) {
-          if (!row || !row.item || !itemById.has(row.item)) continue;
-          soldItems.add(row.item);
-          shopPoints.push({ item: row.item, vendor, x, y, z, zone });
+        const vendor = vendorName(props);
+        // Skip the test realm's catch-all stall.
+        //
+        // "Major Update Preview Merchant (debug)" stands in three hubs and
+        // holds 873 of the roughly 1080 stock rows in the game across its 26
+        // stalls: it exists to hand testers one of everything on the PTR, and
+        // it is not on the live realm. Counting it made four hundred items
+        // claim they were "sold by a merchant" and pointed the tracker at an
+        // NPC nobody can walk to, which buried the few real sellers - Zoey
+        // with 31 lines, Mira with 7, the wandering merchants and the mount
+        // tamers. The (debug) marker in the display name is the only thing in
+        // the prefab that sets these apart, so it is what we filter on.
+        if (!/\(debug\)/i.test(vendor)) {
+          for (const row of stock) {
+            if (!row || !row.item || !itemById.has(row.item)) continue;
+            soldItems.add(row.item);
+            shopPoints.push({ item: row.item, vendor, x, y, z, zone });
+            let who = vendorsByItem.get(row.item);
+            if (!who) vendorsByItem.set(row.item, who = new Set());
+            who.add(vendor);
+          }
         }
       }
+      // The other half of the hub vendors: this node is the placement, and
+      // the stock lives in the res.pak prefab its id is named after. See
+      // stockByPrefab - Glory_Merchant_2 here, Glory_Merchant.prefab there.
+      const placed = stockByPrefab.get(
+        String(props.id || '').replace(/_\d+$/, ''));
+      if (placed) {
+        for (const row of placed.rows) {
+          if (!row || !row.item || !itemById.has(row.item)) continue;
+          soldItems.add(row.item);
+          shopPoints.push({ item: row.item, vendor: placed.vendor,
+                            x, y, z, zone });
+          let who = vendorsByItem.get(row.item);
+          if (!who) vendorsByItem.set(row.item, (who = new Set()));
+          who.add(placed.vendor);
+          const price = costText(row.cost);
+          if (price && !costByItem.has(row.item))
+            costByItem.set(row.item, price);
+        }
+      }
+
       // An orb that opens an instance: the world-side anchor for everything
       // that only spawns inside that instance.
       const target = props.props && props.props.targetActivity;
@@ -581,6 +688,39 @@ function scanWorld(pak, pathFilter) {
 }
 
 const respak = openPak(join(game, 'res.pak'));
+
+// Hub vendors live in res.pak, and the world only places them by reference.
+//
+// A stall in res.map.pak carries its stock inline, which is how the wandering
+// merchants and the mount tamers were found. The hub NPCs do not: the world
+// holds an `element` named Glory_Merchant_2 with a position and nothing else,
+// while the stall itself sits in res.pak's Glory_Merchant.prefab at the
+// origin with no zone. Neither half is any use alone, and the generator only
+// ever read the map - so Shiro James, Nelly Xyr and Rumi were not in the
+// atlas at all, and the Hero Gear Cache looked like it had no source when it
+// is sold for 100 Badges of Glory in four different hubs.
+//
+// The two halves are joined by name: strip the placement's trailing index and
+// what is left is the prefab's own basename.
+const stockByPrefab = new Map();   // prefab basename -> {vendor, rows}
+for (const f of respak.files) {
+  if (!f.path.endsWith('.prefab')) continue;
+  let doc;
+  try { doc = readHBSON(respak.read(f)); } catch { continue; }
+  walkNodes(doc.root, (node) => {
+    const p = node.props;
+    if (!p || typeof p !== 'object') return;
+    const rows = p.props && p.props.shop;
+    if (!Array.isArray(rows) || !rows.length) return;
+    const vendor = vendorName(p);
+    if (/\(debug\)/i.test(vendor)) return;
+    const base = f.path.replace(/^.*\//, '').replace(/\.prefab$/, '');
+    stockByPrefab.set(base, { vendor, rows });
+  });
+}
+console.log(`vendors: ${stockByPrefab.size} hub stalls in res.pak - ` +
+            [...stockByPrefab.values()].map((v) => v.vendor).join(', '));
+
 let mapPak = null;
 try {
   mapPak = openPak(join(game, 'res.map.pak'));
@@ -670,7 +810,18 @@ function acquisitionOf(itemId) {
 
   const loot = lootSources(itemId);
   if (loot.length) parts.push(`Drops: ${loot.join(', ')}`);
-  if (soldItems.has(itemId)) parts.push('Sold by a merchant');
+  // Name the seller. "Sold by a merchant" was true of four hundred items and
+  // useful for none of them: the point of the line is knowing who to walk to,
+  // and the tracker target beside it carries that vendor's own position.
+  // Filled in the same pass as soldItems, so the two always agree.
+  const sellers = vendorsByItem.get(itemId);
+  if (sellers && sellers.size) {
+    const names = [...sellers];
+    const price = costByItem.get(itemId);
+    parts.push('Sold by ' + names.slice(0, 2).join(' and ') +
+               (names.length > 2 ? ` and ${names.length - 2} more` : '') +
+               (price ? ` for ${price}` : ''));
+  }
   return parts;
 }
 
@@ -791,13 +942,32 @@ function groupMembers(groupId, depth = 0) {
   return out;
 }
 
-// Which released region a zone belongs to. The codex is organised by
-// region, and only Z1-Z3 are visible in it - Z4 and the test zone are
-// flagged hidden, being unreleased.
+// Which released region a zone belongs to. The codex is organised by region,
+// and codexCategory is the list it builds those pages from: one row per
+// region, each naming the zone it covers and carrying its own `hidden` flag.
+// Read it.
+//
+// This used to be the literal map ['Z1_Region','Z1'], ['Z2_Region','Z2'],
+// ['Z3_Region','Z3'] - the answer that read gave in October, frozen into the
+// generator. The December patch released Obral Summit by flipping Z4's
+// `hidden` to false, and because this was a constant rather than a read,
+// every Z4 creature, activity and dungeon failed the "can a player reach
+// this?" test below and was dropped from the atlas without a word. A
+// hardcoded answer to a question the data already answers is a bug with a
+// delay on it.
+//
+// Bel_Etir_Region has no codexCategory row at all, so it stays absent here on
+// purpose: the game's own codex has no Bel-Etir page either.
 const zoneById = new Map(sheet('zone').lines.map((z) => [z.id, z]));
-const VISIBLE_REGIONS = new Map([
-  ['Z1_Region', 'Z1'], ['Z2_Region', 'Z2'], ['Z3_Region', 'Z3'],
-]);
+const VISIBLE_REGIONS = new Map(
+  (sheet('codexCategory')?.lines || [])
+    .filter((c) => c.region && !c.hidden)
+    .map((c) => [c.region, c.id]));
+if (!VISIBLE_REGIONS.size)
+  throw new Error('codexCategory has no visible region rows - the sheet ' +
+                  'moved, and every region-gated entry would be dropped');
+console.log('regions: ' + [...VISIBLE_REGIONS.values()].join(', ') +
+            ' visible in the codex');
 function regionOf(zoneId) {
   let z = zoneById.get(zoneId);
   for (let i = 0; z && i < 10; i++) {
@@ -954,7 +1124,7 @@ function factionTargets(faction) {
                         (c) => `${faction} - ${prettyZone(c.zone)}`);
 }
 
-function targetsFor(itemId, sold) {
+function targetsFor(itemId, sold, depth = 0) {
   const targets = [];
   const push = (t) => {
     if (targets.length < 6 && t.label && !targets.some((o) => o.label === t.label))
@@ -1011,7 +1181,17 @@ function targetsFor(itemId, sold) {
     if (!targets.length)
       for (const t of chestTargets(id)) push(t);
 
-    const unit = unitById.get(id) || unitById.get(id.replace(/_?LT2$/, ''));
+    // A table that is a container's contents is not a place: defer to
+    // wherever the container itself comes from, one level and no further.
+    if (!depth)
+      for (const c of containersByTable.get(id) || []) {
+        if (c.id === itemId) continue;
+        const who = cleanText(c.texts?.name || c.id);
+        for (const t of targetsFor(c.id, soldItems.has(c.id), 1))
+          push({ ...t, label: `${who}: ${t.label}` });
+      }
+
+    const { unit } = unitForTable(id);
     if (unit) {
       // Where that creature actually is - the same answer its own bestiary
       // entry gives, including "at the entrance of the dungeon it lives in"

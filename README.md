@@ -12,7 +12,7 @@ A completion tracker that runs as its own overlay — no other mod required.
 It answers "what exists, what do I have, and where do I get the rest" for
 every collectible category in the game.
 
-- **1639 entries across 13 pages** — appearances, mounts, pets, gliders,
+- **2510 entries across 13 pages** — appearances, mounts, pets, gliders,
   trinkets, weapons, consumables, materials, recipes, augments, misc,
   creatures and runes — each with the game's own icon, name and description
 - **Ownership read from memory**, per stack: *Bank x3 - Lv 25 - Rare*,
@@ -23,9 +23,35 @@ every collectible category in the game.
   the distance and direction below it
 - **Search across every page**, and per-page filters (weapons by class,
   recipes by job, creatures by type and region, gear by slot)
+- **It looks like the game**, because the colours are the game's own
 
 Press **F8** in game. See **[host/README.md](host/README.md)** for how it
 works and how to build it.
+
+### Why it matches
+
+Farever ships the LESS sources its stylesheet is compiled from, in
+`res.light.pak` under `UI/Style/`. So the window is not an impression of the
+game's look: the parchment ground is `@colkit-bg`, the header is
+`window-header`'s own tint and its own 38-pixel height, an item cell is
+`@item-size`, a button's corner is `@kit-button-border-rad`, and the tab
+strip follows `.tab-generic` — which makes the *selected* tab the pale one
+with dark ink, the opposite of what you would guess. Every constant is in
+[`host/src/theme.h`](host/src/theme.h) with the variable it came from named
+beside it.
+
+Two things are read from the window art rather than a variable, because that
+is where the value lives: `UI/Window/background03.png` is a rounded rectangle
+with a `#e6cfc6` fill, a six-pixel `#ceb7aa` rim and a corner of radius
+seven, and `UI/Window/header_tooltip.png` is a white alpha ramp. A fill, a
+rim, a radius and a ramp are four numbers, so the overlay draws them and the
+release ships no extra asset.
+
+The one place the game's palette is not used as-is: `@rarity-common` is
+`#e1e1e1`, near-white, because the game only ever prints an item name on a
+dark tooltip header. The atlas does that too — a name sits on a block of its
+rarity's colour — but in a list on parchment it uses the darker rarity tones
+the game ships for exactly that case.
 
 ## Weapon Mastery
 
@@ -55,7 +81,7 @@ monitor. Drag it anywhere while the atlas is open.
 
 ## Routes
 
-The waypoint arrow follows a whole list, not one place. **69 routes and 1001
+The waypoint arrow follows a whole list, not one place. **86 routes and 1280
 waypoints** are generated straight out of the game's level data — every world,
 recipe, orb, vault and camp chest, every secret orb, and every ore and herb
 node, grouped by area. Start one and the arrow points at the nearest waypoint
@@ -127,7 +153,7 @@ game: `!!size`, `!!opacity`, and the `Ignored N` chip's click-to-remove panel.
   own icon and rarity colour, and `!!link <name>` copies one to the clipboard
   ready to paste. Everyone without the mod sees the plain text they always
   did. Type the **display name**, the one the atlas search box matches: an id
-  is not the name with the spaces removed, and only 182 of the 1639 entries
+  is not the name with the spaces removed, and only 385 of the 2510 entries
   have an id you could guess from the name at all — `Credence` is `Bow_Craft`.
   Ids still work if you have one — see
   [docs/chat.md](docs/chat.md#item-links)
@@ -295,7 +321,7 @@ If it cannot find the game, tell it:
 install.cmd --game "D:\SteamLibrary\steamapps\common\Farever"
 ```
 
-**Why Node.js.** The atlas is 1639 items with the game's own names, icons,
+**Why Node.js.** The atlas is 2510 items with the game's own names, icons,
 descriptions and loot tables. That is Shiro Games' data, not ours to put in a
 download — so the generators ship and the haul does not, and they run on Node
 (18 or newer; no `npm install`, they use only Node's own libraries). It is

@@ -24,6 +24,7 @@
 #include "input.h"
 #include "navigator.h"
 #include "overlay.h"
+#include "theme.h"
 
 namespace fmk {
 
@@ -739,7 +740,7 @@ static void draw_arrow_3d(float cx, float cy, float r, double a) {
     build(1.16f, 0, 1.5f, o);      // shadow: slightly larger, nudged down
     build(1.00f, 0, 0, p);
 
-    const Color shadow{0.02f, 0.03f, 0.05f, 0.55f};
+    const Color shadow = theme::hex(0x1A1512, 0.55f);
     draw_triangle(o[0].x, o[0].y, o[1].x, o[1].y, o[3].x, o[3].y, shadow);
     draw_triangle(o[0].x, o[0].y, o[3].x, o[3].y, o[2].x, o[2].y, shadow);
 
@@ -951,8 +952,8 @@ void nav_draw(float screen_w, float screen_h) {
     // Frameless while playing, like TomTom - only the arrow and its text
     // sit over the world. The panel appears when it can be dragged.
     if (movable) {
-        draw_rect(x, y, w, h, {0.05f, 0.06f, 0.09f, 0.80f});
-        draw_rect_outline(x, y, w, h, 1.0f, {0.35f, 0.75f, 1.0f, 0.8f});
+        draw_rect(x, y, w, h, theme::hex(0x29241F, 0.80f));
+        draw_rect_outline(x, y, w, h, 1.0f, theme::hex(0xDDA14D, 0.8f));
     }
 
     const float cx = x + w * 0.5f;
@@ -964,29 +965,30 @@ void nav_draw(float screen_w, float screen_h) {
     draw_text(cx - dist_w * 0.5f, yy, kDistSz, {1.0f, 1.0f, 1.0f, 1.0f},
               where);
     yy += kDistSz + 4;
-    draw_text(cx - name_w * 0.5f, yy, kNameSz, {0.86f, 0.89f, 0.95f, 1.0f}, name);
+    draw_text(cx - name_w * 0.5f, yy, kNameSz, theme::hud_ink, name);
     yy += kNameSz + 3;
-    draw_text(cx - label_w * 0.5f, yy, kLabelSz, {0.55f, 0.60f, 0.70f, 1.0f},
+    draw_text(cx - label_w * 0.5f, yy, kLabelSz, theme::hud_soft,
               label);
 
     if (show_progress) {
         yy += kLabelSz + 3;
-        draw_text(cx - prog_w * 0.5f, yy, kProgSz, {0.50f, 0.56f, 0.66f, 1.0f},
+        draw_text(cx - prog_w * 0.5f, yy, kProgSz, theme::hud_faint,
                   progress);
         yy += kProgSz + 4;
         // The bar carries the whole story at a glance, which the pill needs
         // more than the numbers do while you are running.
         const float bw = w - 2 * pad;
-        draw_rect(x + pad, yy, bw, bar_h, {0.14f, 0.16f, 0.22f, 0.9f});
+        draw_rect(x + pad, yy, bw, bar_h, theme::hex(0x4B433E, 0.9f));
         const float frac = total > 0 ? (float)done / (float)total : 0.0f;
         if (frac > 0)
-            draw_rect(x + pad, yy, bw * frac, bar_h, {0.40f, 0.78f, 1.0f, 0.95f});
+            draw_rect(x + pad, yy, bw * frac, bar_h,
+                      theme::hex(0xDDA14D, 0.95f));
         yy += bar_h;
     }
 
     if (show_keys) {
         yy += 6;
-        draw_text(cx - keys_w * 0.5f, yy, kKeysSz, {0.45f, 0.52f, 0.62f, 1.0f},
+        draw_text(cx - keys_w * 0.5f, yy, kKeysSz, theme::hud_faint,
                   keys);
     }
 }

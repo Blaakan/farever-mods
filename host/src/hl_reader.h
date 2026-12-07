@@ -41,6 +41,23 @@ struct Item {
     int32_t count = 1;        // stack size, from the slot's `count` field
     std::string cls;          // runtime class, e.g. st.item.Weapon
     std::string source;       // bank / bankEquipment / equipped / bags
+
+    // Infusion, which only gear has: these fields are declared on
+    // st.item.Gear, so `gear` says whether the item is one (Gear, Armor or
+    // Weapon) and the rest mean nothing when it is not.
+    //
+    // `infusion` is the InfusionPassive skill id the piece was infused with
+    // and `infusion_stat` the attribute id its bonus rolled; both are empty
+    // on a piece that has none, which is the game's own null.
+    //
+    // `flags` is st.Item.flags as the game stores it - bit 0 Flawless, bit 1
+    // Prismatic, the constructor order of st.ItemFlag - or -1 when the flags
+    // object did not read back as one. Unread is kept apart from "no flag
+    // set": a piece that could not be read is not a piece known to be plain.
+    bool gear = false;
+    std::string infusion;
+    std::string infusion_stat;
+    int32_t flags = -1;
 };
 
 // Everything the tracker needs to call a weapon or trinket "owned": the
@@ -62,7 +79,13 @@ struct Inventories {
     // The item id of the weapon in the main hand, or empty for an empty hand.
     // This is the game's own `activeWeapon`: equipment slot 0.
     std::string active_weapon;
+    // The bank is tabbed: `bank` and `bank_equipment` are every tab's
+    // contents one after another, and `bank_slots` the tabs' bankNbSlots
+    // added up. `bank_tabs` is how many tabs the account owns - the game's
+    // own nbBanks, which is what its bank window draws. It goes to the log
+    // and not into the dump, whose keys are what they were before the tabs.
     int32_t bank_slots = 0;
+    int32_t bank_tabs = 0;
 };
 
 // Finds the local Hero. Cheap when the cached pointer still validates;
@@ -254,11 +277,13 @@ bool reader_read_camera(double* px, double* py, double* pz,
 // Two separate surfaces, and they answer different questions.
 //
 // `st.player.ChatClient.history` is the durable one: every message this
-// client has received, in arrival order. It is NOT a replicated property -
-// there is no `__net_mark_history` beside it - and `localReceiveMessage`
-// (ChatClient.hx:25-29) stamps `localStamp` with sys_time() and does a bare
+// client has received, in arrival order. It is a static of the class - one
+// array for the process, not one per ChatClient - and `localReceiveMessage`
+// (ChatClient.hx:30-34) stamps `localStamp` with sys_time() and does a bare
 // push. No trim, no ring buffer. So the whole session is there, indices are
-// stable, and tailing it is "read the length, decode what is new".
+// stable, and tailing it is "read the length, decode what is new". What ends
+// it is the main menu: `MenuApp.init` calls `ChatClient.resetHistory`, which
+// puts a new empty array in its place.
 //
 // `ui.hud.ChatBox` is the display, and it is ephemeral: `reloadMessages`
 // empties the flow outright. It is read for three things history cannot
@@ -286,10 +311,11 @@ struct ChatMessage {
     ChatChannel channel = kChatUnknown;
     std::string sender;   // the speaking character; empty on a system line
     std::string text;
-    // The far end of a whisper. The Player and Group constructors carry a
-    // payload, and reading an enum's parameters needs the construct table
-    // rather than a fixed offset - so this is best-effort and validated by
-    // class name. Empty means "could not read it", never a guess.
+    // The far end of a whisper: the name the Player constructor carries,
+    // which is the other player whichever way the whisper went. Reading an
+    // enum's parameters needs the construct table rather than a fixed offset
+    // - so this is best-effort and validated by class. Empty means "could not
+    // read it", never a guess.
     std::string other;
     double stamp = 0;     // ChatClient's own sys_time() arrival stamp
     bool mine = false;    // the logged-in character said it

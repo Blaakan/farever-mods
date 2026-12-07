@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "overlay.h"
+#include "theme.h"
 #include "routes.h"
 
 namespace fmk {
@@ -291,16 +292,12 @@ bool button(const InputState& in, bool clicked, float x, float y, float w,
             float h, const char* label, bool enabled, Color on) {
     const bool hot = enabled && in.mouse_x >= x && in.mouse_x < x + w &&
                      in.mouse_y >= y && in.mouse_y < y + h;
-    Color bg = enabled ? (hot ? on : Color{0.14f, 0.17f, 0.24f, 1.0f})
-                       : Color{0.09f, 0.10f, 0.14f, 1.0f};
-    draw_rect(x, y, w, h, bg);
-    draw_rect_outline(x, y, w, h, 1.0f,
-                      enabled ? Color{0.30f, 0.38f, 0.52f, 1.0f}
-                              : Color{0.16f, 0.18f, 0.24f, 1.0f});
+    const Color bg = enabled ? (hot ? on : theme::button) : theme::locked;
+    draw_round_rect(x, y, w, h, theme::btn_radius, bg);
     const float tw = measure_text(12, label);
     draw_text(x + (w - tw) * 0.5f, y + (h - 12) * 0.5f - 1, 12,
-              enabled ? Color{0.90f, 0.93f, 0.98f, 1.0f}
-                      : Color{0.35f, 0.38f, 0.45f, 1.0f},
+              enabled ? theme::on_dark
+                      : theme::hex(0x8A837E),
               label);
     return enabled && clicked && in.click_x >= x && in.click_x < x + w &&
            in.click_y >= y && in.click_y < y + h;
@@ -386,14 +383,14 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
     // is running, not in a menu somewhere else.
     {
         const float box_h = 58;
-        draw_rect(x, cy, w, box_h, {0.07f, 0.09f, 0.13f, 1.0f});
+        draw_round_rect(x, cy, w, box_h, theme::btn_radius, theme::inner);
         draw_rect_outline(x, cy, w, box_h, 1.0f,
-                          st.active ? Color{0.30f, 0.55f, 0.80f, 1.0f}
-                                    : Color{0.16f, 0.18f, 0.24f, 1.0f});
+                          st.active ? theme::highlight
+                                    : theme::body_rim);
         if (st.active) {
             char head[192];
             _snprintf_s(head, sizeof(head), _TRUNCATE, "Following: %s", st.name);
-            draw_text(x + pad, cy + 7, 14, {0.92f, 0.95f, 1.0f, 1.0f}, head);
+            draw_text(x + pad, cy + 7, 14, theme::ink, head);
             char sub[256];
             if (st.is_route)
                 _snprintf_s(sub, sizeof(sub), _TRUNCATE,
@@ -405,20 +402,20 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
                             "tracking one place - %s%s%s",
                             st.label[0] ? st.label : "-",
                             st.where[0] ? "  -  " : "", st.where);
-            draw_text(x + pad, cy + 27, 12, {0.60f, 0.66f, 0.76f, 1.0f}, sub);
+            draw_text(x + pad, cy + 27, 12, theme::ink_soft, sub);
 
             const float bw = 68, bh = 22, by = cy + 16;
             float bx = x + w - pad - bw;
             if (button(in, clicked, bx, by, bw, bh, "Stop", true,
-                       {0.45f, 0.20f, 0.22f, 1.0f}))
+                       theme::danger))
                 nav_untrack();
             bx -= bw + 6;
             if (button(in, clicked, bx, by, bw, bh, "Restart", st.is_route,
-                       {0.20f, 0.30f, 0.45f, 1.0f}))
+                       theme::button_hot))
                 nav_restart();
             bx -= bw + 6;
             if (button(in, clicked, bx, by, bw, bh, "Skip", st.is_route,
-                       {0.20f, 0.30f, 0.45f, 1.0f}))
+                       theme::button_hot))
                 nav_skip();
             // What the list means, and the one place it can be changed. It
             // matters most for a queue built by hand: "add this first" only
@@ -427,18 +424,18 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
             const bool ordered = st.mode == kNavOrder;
             if (button(in, clicked, bx, by, 106, bh,
                        ordered ? "In order" : "Nearest first", st.is_route,
-                       {0.20f, 0.30f, 0.45f, 1.0f}))
+                       theme::button_hot))
                 nav_set_mode(ordered ? kNavRoute : kNavOrder);
 
             // The same two actions on keys, because they are wanted while
             // running and this page is behind F8.
-            draw_text(x + pad, cy + 41, 11, {0.40f, 0.45f, 0.55f, 1.0f},
+            draw_text(x + pad, cy + 41, 11, theme::ink_faint,
                       "F10 skips the current waypoint - Shift+F10 clears the "
                       "route");
         } else {
-            draw_text(x + pad, cy + 7, 14, {0.55f, 0.60f, 0.70f, 1.0f},
+            draw_text(x + pad, cy + 7, 14, theme::ink_soft,
                       "Nothing tracked");
-            draw_text(x + pad, cy + 27, 12, {0.40f, 0.45f, 0.55f, 1.0f},
+            draw_text(x + pad, cy + 27, 12, theme::ink_faint,
                       "Start a route below, click a point of interest on the "
                       "game's own map, or press F9 to drop a waypoint where "
                       "you stand.");
@@ -454,14 +451,14 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
         const bool have_hero = nav_hero_pos(&hx, &hy, &hz);
 
         if (button(in, clicked, bx, cy, 128, bh, "Drop waypoint here",
-                   have_hero, {0.20f, 0.34f, 0.50f, 1.0f})) {
+                   have_hero, theme::button_hot)) {
             nav_queue("Waypoint", hx, hy, hz);
             toast("Waypoint dropped at %.0f, %.0f", hx, hy);
         }
         bx += 134;
 
         if (button(in, clicked, bx, cy, 120, bh, "Import from clipboard", true,
-                   {0.20f, 0.34f, 0.50f, 1.0f})) {
+                   theme::button_hot)) {
             std::string text;
             if (!clipboard_get(&text)) {
                 toast("Could not read the clipboard.");
@@ -500,7 +497,7 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
         bx += 126;
 
         if (button(in, clicked, bx, cy, 118, bh, "Copy active as code",
-                   st.active, {0.20f, 0.34f, 0.50f, 1.0f})) {
+                   st.active, theme::button_hot)) {
             Route r = active_as_route(st);
             // Rebuilt from the routes list when the active thing is one of
             // ours, so the code carries the whole route rather than only the
@@ -557,24 +554,24 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
             }
         }
 
-        draw_rect(x, cy, fw, bh, {0.03f, 0.04f, 0.06f, 1.0f});
+        draw_round_rect(x, cy, fw, bh, theme::tip_radius, theme::field);
         draw_rect_outline(x, cy, fw, bh, 1.0f,
-                          g_naming ? Color{0.35f, 0.75f, 1.0f, 1.0f}
-                                   : (hot ? Color{0.45f, 0.50f, 0.60f, 1.0f}
-                                          : Color{0.20f, 0.23f, 0.30f, 1.0f}));
+                          g_naming ? theme::highlight
+                                   : (hot ? theme::ink_soft
+                                          : theme::body_rim));
         if (g_name_buf.empty() && !g_naming) {
-            draw_text(x + 7, cy + 5, 12, {0.38f, 0.42f, 0.50f, 1.0f},
+            draw_text(x + 7, cy + 5, 12, theme::ink_faint,
                       "Name it, then Save as route");
         } else {
             std::string shown = g_name_buf;
             if (g_naming) shown += "_";
-            draw_text(x + 7, cy + 5, 12, {0.90f, 0.93f, 0.98f, 1.0f},
+            draw_text(x + 7, cy + 5, 12, theme::ink,
                       shown.c_str());
         }
 
         const bool can_save = !trim(g_name_buf).empty();
         if (button(in, clicked, x + fw + 6, cy, 110, bh, "Save as route",
-                   can_save, {0.22f, 0.42f, 0.30f, 1.0f}) ||
+                   can_save, theme::good) ||
             (submit && can_save)) {
             // The waypoints come from the navigator, which is the only place
             // that knows what has been dropped since the last save.
@@ -610,7 +607,7 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
     if (!g_toast.empty()) {
         if (GetTickCount() - g_toast_tick > 8000) g_toast.clear();
         else {
-            draw_text(x, cy, 12, {0.70f, 0.82f, 0.60f, 1.0f}, g_toast.c_str());
+            draw_text(x, cy, 12, theme::good_ink, g_toast.c_str());
             cy += 18;
         }
     }
@@ -642,7 +639,7 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
     const float total_h = list.size() * row_h;
 
     if (list.empty()) {
-        draw_text(x, list_y + 6, 13, {0.45f, 0.50f, 0.60f, 1.0f},
+        draw_text(x, list_y + 6, 13, theme::ink_soft,
                   "No routes yet. Run tools/gen-routes.mjs for the generated "
                   "set, or drop waypoints and save them.");
         return;
@@ -658,19 +655,19 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
                          in.mouse_y >= ry && in.mouse_y < ry + row_h - 2;
 
         draw_rect(x, ry, w, row_h - 2,
-                  running ? Color{0.13f, 0.22f, 0.32f, 1.0f}
-                          : (hot ? Color{0.11f, 0.13f, 0.19f, 1.0f}
-                                 : Color{0.07f, 0.08f, 0.12f, 1.0f}));
-        if (running) draw_rect(x, ry, 3, row_h - 2, {0.35f, 0.75f, 1.0f, 1.0f});
+                  running ? theme::hex(0xD8BFB0)
+                          : (hot ? theme::hex(0xDEC5B8)
+                                 : theme::body));
+        if (running) draw_rect(x, ry, 3, row_h - 2, theme::highlight);
 
-        draw_text(x + 10, ry + 4, 13, {0.90f, 0.93f, 0.98f, 1.0f},
+        draw_text(x + 10, ry + 4, 13, theme::ink,
                   r.name.c_str());
         char sub[160];
         _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%d waypoints - %s%s%s",
                     (int)r.points.size(),
                     r.mode == kNavOrder ? "in order" : "nearest first",
                     r.zone.empty() ? "" : " - ", r.zone.c_str());
-        draw_text(x + 10, ry + 19, 11, {0.48f, 0.53f, 0.63f, 1.0f}, sub);
+        draw_text(x + 10, ry + 19, 11, theme::ink_soft, sub);
 
         // Distance to the nearest waypoint: the one number that says whether
         // this route is worth starting from where you are standing.
@@ -678,21 +675,21 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
         if (nav_format_distance(r.points.data(), (int)r.points.size(), dist,
                                 sizeof(dist))) {
             const float dw = measure_text(12, dist);
-            draw_text(x + w - 190 - dw, ry + 9, 12, {0.58f, 0.64f, 0.74f, 1.0f},
+            draw_text(x + w - 190 - dw, ry + 9, 12, theme::ink_soft,
                       dist);
         }
 
         const float bw = 62, bh = 22, by = ry + 5;
         if (button(in, clicked, x + w - 10 - bw, by, bw, bh,
                    running ? "Restart" : "Start", true,
-                   {0.20f, 0.34f, 0.50f, 1.0f})) {
+                   theme::button_hot)) {
             char key[224];
             _snprintf_s(key, sizeof(key), _TRUNCATE, "route/%s", r.name.c_str());
             nav_start_route(key, r.name.c_str(), r.points.data(),
                             (int)r.points.size(), r.mode);
         }
         if (button(in, clicked, x + w - 16 - bw * 2, by, bw, bh, "Copy", true,
-                   {0.20f, 0.34f, 0.50f, 1.0f})) {
+                   theme::button_hot)) {
             const std::string code =
                 std::string(kSharePrefix) + b64_encode(serialize_route(r));
             if (clipboard_put(code))
@@ -705,7 +702,7 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
         // would come back on the next patch and read as a bug.
         if (r.custom &&
             button(in, clicked, x + w - 22 - bw * 2 - 26, by, 26, bh, "x", true,
-                   {0.45f, 0.20f, 0.22f, 1.0f})) {
+                   theme::danger)) {
             const std::string name = r.name;   // `r` dies with the refresh
             Lock lk;
             auto same = std::find_if(
@@ -722,10 +719,10 @@ void routes_draw(const InputState& in, bool clicked, float x, float y, float w,
 
     if (max_scroll > 0) {
         const float tx = x + w - 4;
-        draw_rect(tx, list_y, 4, list_h, {0.10f, 0.11f, 0.16f, 1.0f});
+        draw_rect(tx, list_y, 4, list_h, theme::inner);
         const float th = list_h * (list_h / total_h);
         draw_rect(tx, list_y + (list_h - th) * (g_scroll / max_scroll), 4, th,
-                  {0.30f, 0.38f, 0.52f, 1.0f});
+                  theme::button);
     }
 }
 

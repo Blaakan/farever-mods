@@ -86,7 +86,11 @@ bool atlas_ui_find_by_name(const std::string& name, AtlasItemInfo* out);
 // or the atlas texture failed to load.
 void atlas_ui_draw_icon(int icon, float x, float y, float size, float alpha);
 
-// The colour the atlas paints a rarity, so borders agree across mods.
+// The colour the atlas paints a rarity, so borders agree across mods. This
+// is the game's own @rarity-* set, which is meant for a dark ground - every
+// caller is drawing over the world. Inside the atlas window, which has a
+// light one, theme::rarity_ink is the same five rarities in the darker tones
+// the game ships for that case.
 Color atlas_ui_rarity_color(int rarity);
 
 }  // namespace fmk

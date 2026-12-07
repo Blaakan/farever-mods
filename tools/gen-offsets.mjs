@@ -57,9 +57,9 @@ const types = JSON.parse(readFileSync(typesPath, 'utf8'));
 // a promise the reader depends on, and a missing one should fail the build
 // rather than surface as a wild pointer at runtime.
 const WANT = [
-  // `name` is the character name, and it is what a chat line's sender
-  // resolves to: a message's `sender` is an ent.Unit, and for player chat
-  // that unit is the speaker's Hero.
+  // `name` is the character name. A chat line carries its sender's name
+  // itself now ({ name, uid }), so this is only what the local character is
+  // called, for telling which lines are your own when a uid is missing.
   ['ent.Hero', ['player', 'lockedTarget', 'autoTarget', 'weaponInHand',
                 'loadout', 'specialization', 'name']],
   // Crafting. Jobs are per-character, and each carries the crafts that
@@ -142,8 +142,9 @@ const WANT = [
   ['h3d.scene.Scene', ['camera']],
   ['h3d.Camera', ['pos', 'target']],
   ['h3d.VectorImpl', ['x', 'y', 'z']],
-  // `chatClient` is the chat history's owner, and `isMe` is what tells the
-  // local player apart when walking a group. `group` carries the party, which
+  // `chatClient` is the object whose class holds the chat history as a
+  // static, and `isMe` is what tells the local player apart when walking a
+  // group. `group` carries the party, which
   // is the payload of the st.Channel.Group constructor.
   // `hero` is how a player gets a world position and therefore a distance. It
   // is null for anyone whose hero has not been replicated to this client,
@@ -197,8 +198,15 @@ const WANT = [
   // record renames the class and this generator fails loudly rather than the
   // reader quietly deciding nothing is done.
   ['hxbit.ObjProxy_Ocompleted_Float', ['completed']],
-  ['hxbit.ObjProxy_OcompletedOnce_Bool_lastCompletion_Float',
-   ['completedOnce', 'lastCompletion']],
+  // The activity record. It gained `highestDifficultyCompleted` with heroic
+  // dungeons, which renamed the class exactly as promised above: it used to
+  // be ObjProxy_OcompletedOnce_Bool_lastCompletion_Float, and a shape with
+  // three fields is named by its hash instead. That it is still the value of
+  // Progress.activities is read, not assumed: Progress.getActivityState
+  // returns this class out of `activities.map.get(id)`, and
+  // Progress.hasActivityCompleted tests its `completedOnce`.
+  ['hxbit.ObjProxy_a353114892d93ff370554d67c84bde2b',
+   ['completedOnce', 'highestDifficultyCompleted', 'lastCompletion']],
   ['hxbit.ObjProxy_ad383d83eed03d0e5475cee203565222',
    ['goalsMap', 'dialog', 'bit']],
   // The weapon mastery record. One field, and the class name says which:
@@ -206,7 +214,16 @@ const WANT = [
   // to get mastery levels (Progress.hx:507).
   ['hxbit.ObjProxy_Oexp_Int', ['exp']],
   ['haxe.ds.StringMap', ['h']],
-  ['st.player.AccountProgress', ['collection', 'bank', 'bankEquipment', 'bankNbSlots']],
+  // The bank is tabbed. What used to be three fields here - bank,
+  // bankEquipment, bankNbSlots - is now one st.player.BankTab per tab, each
+  // carrying those same three. HeroData.applyTo walks `bankTabs` casting every
+  // element to BankTab, and pushes a `new BankTab` into it, which is what says
+  // the list holds nothing else.
+  // `nbBanks` is how many of them the account owns: the list is filled out
+  // to its full length with empty tabs, and BankWindow.initTabs draws only
+  // the first nbBanks.
+  ['st.player.AccountProgress', ['collection', 'bankTabs', 'nbBanks']],
+  ['st.player.BankTab', ['bankNbSlots', 'bank', 'bankEquipment']],
   ['st.player.Collection', ['mounts', 'gliders', 'pets', 'gears', 'toys', 'emotes']],
   ['hxbit.ArrayProxyData', ['array']],
   // Ownership beyond the collection: bank, bags and equipped gear.
@@ -214,8 +231,21 @@ const WANT = [
   ['st.Inventory', ['content', 'baseSize', 'addSize']],
   // Item identity and quality. kind/level/upgradeLevel are on the Gear base;
   // rarity is declared on Weapon.
-  ['st.item.Gear', ['kind', 'level', 'upgradeLevel', 'slots']],
+  //
+  // `infusion` is the InfusionPassive skill a piece was infused with and
+  // `infusionBonusStat` the attribute its bonus rolled, both plain Strings and
+  // both null on a piece that has neither (Gear.isInfusionBonusActive tests
+  // each against null before anything else).
+  ['st.item.Gear', ['kind', 'level', 'upgradeLevel', 'slots', 'infusion',
+                    'infusionBonusStat']],
   ['st.item.Weapon', ['rarity']],
+  // `flags` is an EnumFlags over st.ItemFlag, whose constructors are, in
+  // order, Flawless and Prismatic - so bit 0 and bit 1 of `value`. The game
+  // reads them the same way: Item.getILevel adds Item_FlawlessILevelBonus on
+  // `flags.value & 1`, and Gear.isInfusionBonusActive passes on
+  // `flags.value & 2` without looking at the faction.
+  ['st.Item', ['flags']],
+  ['hxbit.EnumFlagsData', ['value']],
   // Containers the decoder walks. ArrayDyn wraps an ArrayBase (in practice an
   // ArrayObj); ArrayObj's `array` is a native varray whose elements start
   // immediately after the varray header.
@@ -226,20 +256,25 @@ const WANT = [
 
   // --- chat -----------------------------------------------------------------
   //
-  // `history` is where every message the client has received lands, and it is
-  // NOT a replicated property - there is no __net_mark_history beside it.
-  // ChatClient.localReceiveMessage (ChatClient.hx:25-29) stamps localStamp
+  // `history` is where every message the client has received lands. It is a
+  // STATIC of ChatClient now, not a field of the instance, so it is reached
+  // through the class value (`$ChatClient`) the way App.inst is.
+  // ChatClient.localReceiveMessage (ChatClient.hx:30-34) stamps localStamp
   // with sys_time() and does a bare push, with no trim and no ring buffer. So
   // this array is the whole session's chat, in order, and it is the durable
   // source; the ChatBox's own `messages` flow is only what is currently drawn
-  // and gets emptied by reloadMessages.
-  ['st.player.ChatClient', ['history', 'player', 'chat']],
+  // and gets emptied by reloadMessages. The one thing that replaces it is
+  // $ChatClient.resetHistory, whose only caller is MenuApp.init - going back
+  // to the main menu starts an empty history.
+  ['st.player.ChatClient', ['player', 'chat']],
+  ['st.player.$ChatClient', ['history']],
   // The elements of that array are Haxe anonymous structures, so their fields
   // are found by name at runtime through read_virtual_fields rather than by
   // offset. The shape is
   //   { args, channel, localStamp, localTextId, notify, sender, text }
-  // with channel an st.Channel enum: Local | All | AllSystem | Player(Player)
-  // | Group(Group) | System(Player).
+  // with sender a second structure, { name, uid } - it used to be the
+  // speaker's ent.Unit - and channel an st.Channel enum: Local({x,y,z}) | All
+  // | AllSystem | Player(uid, name) | Group | System(String).
   //
   // `messages` is the flow the game draws lines into, and it holds two
   // classes: ChatBoxMessage for a real message and a bare ChatBoxLine for a

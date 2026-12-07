@@ -143,10 +143,62 @@ void note_skip_key(LPARAM lp) {
         InterlockedIncrement(&g_skip_presses);
 }
 
+// Show the mouse pointer while the overlay's windows are up.
+//
+// The game hides the pointer during play and brings it back for its own UI,
+// which is why Alt works and F8 did not: the mod's windows are not the game's
+// windows, so nothing ever told it to. Two levers are needed, because there
+// are two ways to hide a pointer. ShowCursor keeps a process-wide display
+// count and anything below zero is hidden, so the count has to come back up;
+// and a game that re-asserts its own blank cursor on every WM_SETCURSOR will
+// erase it again on the next mouse move unless that message is answered.
+//
+// Both are undone exactly. The raise is counted as it happens rather than
+// assumed, and precisely that many decrements go back on close - so a pointer
+// the game was already showing, in its own menu say, is left as it was found
+// instead of being forced hidden by a symmetric-looking ShowCursor(FALSE).
+volatile LONG g_cursor_raised = 0;    // how many increments on the count are ours
+
+void sync_cursor() {
+    const bool want = InterlockedCompareExchange(&g_visible, 0, 0) != 0;
+    const LONG ours = InterlockedCompareExchange(&g_cursor_raised, 0, 0);
+    if (want == (ours > 0)) return;
+    if (want) {
+        LONG applied = 0;
+        while (applied < 32) {            // a sane bound, never reached
+            const int now = ShowCursor(TRUE);
+            applied++;
+            if (now >= 0) break;
+        }
+        InterlockedExchange(&g_cursor_raised, applied);
+    } else {
+        for (LONG i = 0; i < ours; i++) ShowCursor(FALSE);
+        InterlockedExchange(&g_cursor_raised, 0);
+    }
+}
+
 LRESULT CALLBACK hook_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     const bool active = ui_active();
+    // On the game's own UI thread, which is where ShowCursor belongs. Every
+    // path that moves the toggle - F8, Escape, input_set_visible off a worker
+    // thread - lands here on the next message, and F8 is itself a message, so
+    // the pointer appears on the same keystroke that opens the window.
+    sync_cursor();
 
     switch (msg) {
+        // Answered only while our windows are up. A game that points at its
+        // own blank cursor every time the mouse moves would otherwise rub the
+        // pointer out again between frames.
+        case WM_SETCURSOR:
+            if (InterlockedCompareExchange(&g_visible, 0, 0) &&
+                LOWORD(lp) == HTCLIENT) {
+                // LoadCursor, not LoadCursorW: IDC_ARROW is MAKEINTRESOURCE, which follows
+                // the build's UNICODE setting, and this host is built without it.
+                SetCursor(LoadCursor(nullptr, IDC_ARROW));
+                return TRUE;
+            }
+            break;
+
         case WM_KEYDOWN:
             if (wp == kToggleKey && !(lp & (1 << 30))) {   // ignore autorepeat
                 InterlockedXor(&g_visible, 1);
@@ -235,10 +287,28 @@ LRESULT CALLBACK hook_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             InterlockedExchange(&g_mouse_x, x);
             InterlockedExchange(&g_mouse_y, y);
-            if (active && (g_lbutton || in_ui_rect(x, y)))
-                return 0;
+            // Hold mouse look for as long as our windows are up, and not
+            // only while the pointer is over one of them.
+            //
+            // Showing the pointer was half of what Alt does; the other half
+            // is that the camera stops turning. This game turns on mouse
+            // movement whenever the pointer is free, so a pointer you can see
+            // is still a pointer that spins the world on its way to the
+            // window. Swallowing the move is what the keyboard paths already
+            // do for F8 and for typing: the game is simply not told, and it
+            // picks up from wherever the pointer ended up once the window
+            // closes. ui_active() is the gate, so this lasts exactly as long
+            // as the overlay is actually drawing.
+            if (active) return 0;
             break;
         }
+
+        // The same, for a build that drives the camera off raw input instead.
+        // Consumed through DefWindowProc rather than a bare return, because
+        // WM_INPUT needs it to release the data behind the handle.
+        case WM_INPUT:
+            if (active) return DefWindowProcW(hwnd, msg, wp, lp);
+            break;
 
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
@@ -399,6 +469,10 @@ bool input_install(void* hwnd) {
 
 void input_uninstall() {
     if (!g_hwnd) return;
+    // Hand the display count back before letting go of the window, or an
+    // unload while a window was open would leave the pointer raised forever.
+    InterlockedExchange(&g_visible, 0);
+    sync_cursor();
     // Only restore if we are still the current proc; if something hooked
     // after us, restoring would unhook them too.
     if ((WNDPROC)GetWindowLongPtrW(g_hwnd, GWLP_WNDPROC) == &hook_proc)

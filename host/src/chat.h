@@ -53,6 +53,12 @@
 // argument. `run_command` names the string it acted on whenever the text had
 // not stood still for a whole interval first.
 //
+// **All of that describes the game up to the October 2026 build, and stops
+// being true there.** That build's processMessage keeps only lines that start
+// with "/" to itself and sends everything else, so a `!!` line is broadcast
+// like any other. The surface is switched off for it - `kCommandsStayLocal`
+// in chat.cpp, with the reading - until it has a prefix the game swallows.
+//
 // Files next to the game:
 //
 //   farever-modkit.ini          [chat] - placement, size, filters, options
@@ -68,6 +74,11 @@ namespace fmk {
 // having on a DLL-only install with no generated item database, so the only
 // thing a missing atlas costs is icons on item links.
 void chat_init();
+
+// Whether chat is on at all, as `[chat] enabled` had it when chat_init ran.
+// dllmain asks before starting the chat thread: off means the feature is
+// absent rather than hidden, so nothing reads the game's chat.
+bool chat_enabled();
 
 // Chat thread, about ten times a second. Reads the history length, decodes
 // only what is new, and applies the ignore list and channel filters. Also

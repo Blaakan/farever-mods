@@ -135,6 +135,116 @@ bool probe_enabled() {
     return cached != 0;
 }
 
+// `[overlay] mode = on | passive | off` in farever-modkit.ini. A bisection
+// aid, and it lives in the ini rather than in the environment because the
+// environment does not survive the trip: Steam starts the game from its own
+// service, which does not inherit the shell you typed in. An env-var switch
+// silently does nothing under the launcher almost everybody uses, which is
+// worse than having no switch at all - it reads as a result.
+//
+//   off      the graphics hooks are never installed. Reader, chat, routes and
+//            scanning still run, so a crash can be attributed or ruled out.
+//   passive  hooks installed, every frame passes through undrawn.
+//   on       normal (default).
+int overlay_mode() {
+    static int cached = -1;               // 0 off, 1 passive, 2 on
+    if (cached >= 0) return cached;
+    cached = 2;
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return cached;
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (!slash) return cached;
+    slash[1] = 0;
+    wcsncat_s(path, MAX_PATH, L"farever-modkit.ini", _TRUNCATE);
+    wchar_t val[16]{};
+    GetPrivateProfileStringW(L"overlay", L"mode", L"on", val, 16, path);
+    if (_wcsicmp(val, L"off") == 0)          cached = 0;
+    else if (_wcsicmp(val, L"passive") == 0) cached = 1;
+    else if (_wcsicmp(val, L"probe") == 0)   cached = 3;
+    return cached;
+}
+
+// The game's own top-level window, once it has one.
+HWND find_game_window() {
+    struct Ctx { DWORD pid; HWND hit; };
+    Ctx ctx{ GetCurrentProcessId(), nullptr };
+    EnumWindows([](HWND h, LPARAM p) -> BOOL {
+        Ctx* c = (Ctx*)p;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid != c->pid || !IsWindowVisible(h)) return TRUE;
+        if (GetWindow(h, GW_OWNER)) return TRUE;      // a dialog, not the game
+        RECT r{};
+        if (!GetClientRect(h, &r)) return TRUE;
+        if (r.right - r.left < 64 || r.bottom - r.top < 64) return TRUE;
+        c->hit = h;
+        return FALSE;
+    }, (LPARAM)&ctx);
+    return ctx.hit;
+}
+
+// Whether it is safe to put our hooks into the shared D3D12/DXGI vtables yet.
+//
+// It is not, while the engine is still inside Engine.onCreate. Patching there
+// killed the game outright on a localised build: `[overlay] mode = passive`,
+// which patches and then draws nothing at all, crashed exactly like the full
+// overlay, while `mode = probe` - the same throwaway device and swap chain,
+// no patch - booted fine. So it is the patch, not the drawing and not the
+// second device. What it collides with is Steam's overlay, which hooks Present
+// by detouring dxgi's own bytes and then re-dispatches through the swap chain
+// vtable rather than its own trampoline; with our pointer in that slot the two
+// call each other until the stack is gone. The game boots either way once the
+// engine is up, and boots outside Steam always, which is the injected overlay
+// not being there.
+//
+// English got away with it and French did not, and that is only timing: the
+// French startup loads a language overlay the English path never touches, so
+// onCreate is still running at six seconds where English has finished. A fixed
+// delay would therefore be a statement about one machine. This waits for the
+// thing itself instead - Heaps brings the window up small and the engine
+// resizes it to the real resolution on the way out of onCreate, so the window
+// changing size is that moment, observed from outside with no hook in place.
+//
+// The timeout is not a second guess at the same answer; it is what happens
+// when the premise stops holding - a window that is born at its final size, or
+// an engine that stops resizing. Better a late hook than none.
+bool safe_to_hook(DWORD started) {
+    static RECT first{};
+    static bool have_first = false;
+    static bool said = false;
+
+    if (HWND h = find_game_window()) {
+        RECT r{};
+        if (GetClientRect(h, &r)) {
+            if (!have_first) {
+                have_first = true;
+                first = r;
+                log_line("overlay: game window starts at %ldx%ld - holding the "
+                         "vtable patch until the engine resizes it",
+                         r.right - r.left, r.bottom - r.top);
+            } else if (r.right != first.right || r.bottom != first.bottom) {
+                if (!said) {
+                    said = true;
+                    log_line("overlay: window is %ldx%ld now - engine is past "
+                             "its own setup, safe to hook",
+                             r.right - r.left, r.bottom - r.top);
+                }
+                return true;
+            }
+        }
+    }
+    if (GetTickCount() - started >= 20000) {
+        if (!said) {
+            said = true;
+            log_line("overlay: the window never changed size in 20s - hooking "
+                     "anyway rather than never");
+        }
+        return true;
+    }
+    return false;
+}
+
 // Resolve the genuine dxgi.dll by absolute system path. Never by bare name -
 // that would resolve to this proxy and recurse.
 HMODULE real_dxgi() {
@@ -399,16 +509,61 @@ bool verify_build() {
     return ok;
 }
 
+// The atlas window and the input hook need the overlay's device and its HWND,
+// and nothing at all from the reader. They used to be the first thing in the
+// worker loop, which was fine while the overlay came up during the loading
+// screen: the reader was walking a few hundred megabytes and went round every
+// couple of seconds. Now that the hook waits for the engine to finish, the
+// overlay arrives with the game already in the world and several gigabytes
+// mapped, where one locate sweep runs fifteen seconds and the top of the loop
+// comes round rarely. The overlay drew, F8 did nothing, and the only thing
+// wrong was queueing.
+//
+// So: their own thread and their own cadence. Each half retries on its own,
+// because the HWND can publish a beat after overlay_ready() flips and a
+// one-shot attempt would leave the UI permanently deaf. Input is **not** gated
+// on the atlas - F8, F9, F10, map clicks and dragging the pill all arrive
+// through it, and a DLL-only install with no item database would otherwise
+// lose every key at once, including the F8 that would have explained why.
+DWORD WINAPI ui_worker(LPVOID) {
+    bool ui_ready = false, input_ready = false;
+    for (int tries = 0; !g_stop && tries < 300; tries++) {
+        if (fmk::overlay_ready()) {
+            if (!ui_ready) {
+                ui_ready = fmk::atlas_ui_init();
+                // Once, not every second for the rest of the session. A
+                // missing item database never fixes itself mid-run, and
+                // repeating it buries the line that explains it.
+                static bool said = false;
+                if (!ui_ready && !said) {
+                    said = true;
+                    log_line("atlas: not ready yet (see the line above for "
+                             "why); waypoints and the loot feed still work");
+                }
+            }
+            if (!input_ready)
+                input_ready = fmk::input_install(fmk::overlay_game_hwnd());
+            if (ui_ready && input_ready) return 0;
+        }
+        worker_sleep(1);
+    }
+    return 0;
+}
+
 DWORD WINAPI worker(LPVOID) {
     log_line("worker: started");
-    const DWORD worker_started = GetTickCount();
+    const DWORD started = GetTickCount();
 
     // Let the game get through the earliest part of its own startup. This
     // used to be 20s, from when finding anything meant a memory sweep that
     // was wasted if the game was not ready. GameApp now comes from a static
     // and exists from application start - long before the main menu - so
     // there is nothing to wait for beyond the HashLink runtime being up.
-    for (int i = 0; i < 6 && !g_stop; i++) Sleep(1000);
+    //
+    // Polled rather than slept, because safe_to_hook needs to see the size the
+    // window was born at. Sleep through that and the first size it ever sees
+    // is the resized one, and it has nothing left to compare against.
+    for (int i = 0; i < 24 && !g_stop; i++) { safe_to_hook(started); Sleep(250); }
     if (g_stop) return 0;
 
     const bool build_ok = verify_build();
@@ -442,55 +597,64 @@ DWORD WINAPI worker(LPVOID) {
     // different cadences, and sharing one would mean either the loot diff
     // running five times as often as it needs to or a command answering five
     // times slower than it should.
-    HANDLE chat = CreateThread(nullptr, 0, chat_worker, nullptr, 0, nullptr);
-    if (chat) CloseHandle(chat);
+    // Not started at all when chat is off: reading the game's chat is this
+    // thread's only job, and chat_init has already said so in the log.
+    if (fmk::chat_enabled()) {
+        HANDLE chat = CreateThread(nullptr, 0, chat_worker, nullptr, 0, nullptr);
+        if (chat) CloseHandle(chat);
+    }
+    // See ui_worker: off the reader's cadence entirely, so F8 arrives with the
+    // overlay rather than behind the next sweep.
+    HANDLE ui = CreateThread(nullptr, 0, ui_worker, nullptr, 0, nullptr);
+    if (ui) CloseHandle(ui);
 
     bool reported = false;
     bool overlay_tried = false;
-    bool ui_ready = false;
-    bool input_ready = false;
     bool app_found = false;
     int  app_tries = 0;
     while (!g_stop) {
-        // The reader can start early, but the shared Present vtable must not
-        // be patched while a slower localised build is still in DX12Driver
-        // setup. Give graphics its own conservative delay; the probe objects
-        // still make the hook independent of observing the game's swap chain.
-        // Doing this here also keeps DllMain and the render thread clean.
-        if (!overlay_tried && GetTickCount() - worker_started >= 20000) {
+        // Install the render hook once the engine is out of its own setup -
+        // see safe_to_hook(), which is where the reasoning lives. The probe
+        // objects make the hook independent of ever observing the game's swap
+        // chain; doing it from here keeps DllMain and the render thread clean.
+        if (!overlay_tried && safe_to_hook(started)) {
             overlay_tried = true;
-            log_line("overlay: startup delay elapsed; installing hooks");
-            fmk::overlay_set_draw(&host_draw);
-            fmk::overlay_install();
-        }
-        // The UI needs the device (atlas upload) and the window (input), both
-        // of which exist only after the first frame went through the hook.
-        // Each half retries independently: the HWND can publish a beat after
-        // overlay_ready() flips, and a one-shot attempt would leave the UI
-        // permanently deaf.
-        if (!ui_ready && fmk::overlay_ready()) {
-            ui_ready = fmk::atlas_ui_init();
-            // Once, not every two seconds for the rest of the session. The
-            // retry is right - the device and the window arrive on their own
-            // schedule - but a missing item database never fixes itself
-            // mid-run, and repeating it fills the log that is supposed to
-            // explain it.
-            static bool said = false;
-            if (!ui_ready && !said) {
-                said = true;
-                log_line("atlas: not ready yet (see the line above for why); "
-                         "waypoints and the loot feed still work");
+            const int mode = overlay_mode();   // see overlay_mode()
+            if (mode == 0) {
+                log_line("overlay: [overlay] mode = off - graphics hooks NOT "
+                         "installed for this run");
+            } else {
+                if (mode == 1) {
+                    log_line("overlay: [overlay] mode = passive - hooks "
+                             "installed, every frame passes through undrawn");
+                    fmk::overlay_set_passive();
+                } else if (mode == 3) {
+                    log_line("overlay: [overlay] mode = probe - probe objects "
+                             "created and released, no vtable patched");
+                    fmk::overlay_set_probe_only();
+                }
+                fmk::overlay_set_draw(&host_draw);
+                fmk::overlay_install();
             }
         }
-        // **Not** gated on the atlas. `input_install` is what F8, F9, F10,
-        // map clicks and dragging the pill all arrive through, and the atlas
-        // needs a generated item database that a DLL-only install does not
-        // have. Behind `ui_ready`, someone who copied one file lost every
-        // key on the mod at once - including the F8 that would have shown
-        // them nothing was loaded - which reads as "the mod does not work"
-        // rather than "one file is missing".
-        if (!input_ready && fmk::overlay_ready()) {
-            input_ready = fmk::input_install(fmk::overlay_game_hwnd());
+        // A re-entrant Present made the overlay let go of the vtable slot so
+        // the game could carry on. Take it back, spaced out and a bounded
+        // number of times: the hook we collide with installs itself once
+        // during startup, so a later attempt can land on the other side of it.
+        // If it never does, say so and stop rather than flapping all session.
+        if (fmk::overlay_unhooked()) {
+            static DWORD last = 0;
+            static int   tries = 0;
+            const DWORD now = GetTickCount();
+            if (now - last >= 5000) {
+                last = now;
+                if (++tries > 6) {
+                    fmk::overlay_give_up();
+                } else if (fmk::overlay_repatch()) {
+                    log_line("overlay: retook the Present slot (attempt %d)",
+                             tries);
+                }
+            }
         }
         // GameApp first, and it is the only thing worth searching for: it
         // exists from application start, holds the hero and the camera, and

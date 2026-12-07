@@ -156,6 +156,18 @@ function parse(path) {
   r.p = 3;
 
   const version = r.u8();
+  // Bytecode 7 puts a fixed 24-byte prologue in front of the index stream:
+  // the file's own byte length, then a 16-byte build id
+  // (HL_BUILD_ID_SIZE, hashlink/src/hlmodule.h). Checking the length here is
+  // free and worth it - a half-written hlboot.dat otherwise desynchronises
+  // somewhere inside the string table and reports itself as a parser bug.
+  if (version >= 7) {
+    const declared = r.i32();
+    if (declared !== r.b.length)
+      throw new Error(
+        `hlboot.dat declares ${declared} bytes but the file is ${r.b.length}`);
+    r.p += 16;
+  }
   const flags = r.index();
   const hasDebug = (flags & 1) === 1;
   const nints = r.uindex();
@@ -242,6 +254,12 @@ function parse(path) {
           const npar = r.uindex();
           const params = [];
           for (let p = 0; p < npar; p++) params.push(r.index());
+          // Bytecode 7 also names a constructor's parameters - one string
+          // index each, 0 for unnamed - and writes them only when it takes
+          // any. Read and dropped: nothing here prints them, but they have
+          // to be consumed or the rest of the type table is fiction.
+          if (version >= 7 && npar)
+            for (let p = 0; p < npar; p++) r.uindex();
           t.constructs.push({ name, params });
         }
         break;
@@ -334,14 +352,32 @@ function parse(path) {
       }
       f.ops.push({ op: name, a });
     }
+    // Bytecode 7 gives every function its own name, as a string index
+    // biased by one so that 0 means unnamed. Kept rather than skipped
+    // because labelOf still names functions by walking protos and bindings,
+    // which is the inference this would replace - but nothing reads it yet,
+    // so that remains a change to make deliberately and check.
+    if (version >= 7) {
+      const k = r.uindex();
+      f.lname = k > 0 ? str(k - 1) : null;
+    }
     if (hasDebug) {
       f.debug = readDebug(nops);
       if (version >= 3) {
         // Local-variable assignments. They name registers, but the meaning of
         // the position field is not documented well enough to print without
         // guessing, so they are skipped rather than half-understood.
+        //
+        // Bytecode version 6 adds a third index to each one: the instruction
+        // where the local's scope ends. It is read and dropped like the other
+        // two - but it has to be read, or every function after the first is
+        // decoded one varint out of step.
         const na = r.uindex();
-        for (let k = 0; k < na; k++) { r.uindex(); r.index(); }
+        for (let k = 0; k < na; k++) {
+          r.uindex();
+          r.index();
+          if (version >= 6) r.index();
+        }
       }
     }
     funcs.push(f);

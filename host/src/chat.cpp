@@ -29,6 +29,7 @@
 #include "input.h"
 #include "navigator.h"
 #include "overlay.h"
+#include "theme.h"
 
 namespace fmk {
 
@@ -509,6 +510,29 @@ bool clipboard_put(const std::string& text) {
 // after chatError() for a command it does not know (ChatBox.hx:165). See
 // chat.h for the whole mechanism; the reading-back half lives in
 // poll_chatbox() below.
+//
+// **Off on the October 2026 build, because there it is no longer true.** The
+// game moved its own chat commands from `!` to `/` and rewrote processMessage
+// around that: only a line that starts with "/" is looked at as a command
+// (ChatBox.hx:135), handleCommand knows /all /map /gr /group /p /party /r /s
+// /say and answers anything else with the same local "Unknown chat command",
+// and every line that does NOT start with "/" goes straight on to
+// ChatClient.sendMessage or Whispers.sendMessage (ChatBox.hx:143-164). `!!help`
+// does not start with "/". It is sent, on whatever channel is selected, for
+// everybody there to read.
+//
+// So the surface is switched off rather than left to run beside a broadcast:
+// nothing below acts on a `!!` line, the hints that told you to type one are
+// gone, and typing one gets a warning instead - see poll_chatbox. The commands
+// themselves are untouched, so a new prefix is one decision away; an unknown
+// "/x" is still swallowed locally, which is the property `!!` used to have.
+// The ignore list keeps working from farever-chat-ignore.txt and from the
+// chip, and the settings from farever-modkit.ini.
+//
+// This is a constant and not a probe because the offsets this host carries
+// are for one build and it refuses every other: the answer cannot differ at
+// run time from what was read out of that build's bytecode.
+constexpr bool kCommandsStayLocal = false;
 
 const char* kCommands[] = {"!!help",  "!!ignore", "!!unignore", "!!ignores",
                            "!!find",  "!!clear",  "!!chat",     "!!time",
@@ -1005,9 +1029,18 @@ void poll_chatbox() {
         // surface with it. Buffering unconditionally costs nothing: what is
         // buffered is only ever acted on if it starts with `!!`.
         if (g_cmd_buf != input) {
+            const bool was_armed = g_cmd_armed;
             g_cmd_buf = input;
             g_cmd_armed = input.size() > 2 && input.compare(0, 2, "!!") == 0;
             g_cmd_samples = 1;
+            // On a build that sends `!!` lines there is one useful thing left
+            // to do with seeing one being typed, and it has to happen now,
+            // while Escape still works. Once per line, not once per keystroke.
+            if (!kCommandsStayLocal && g_cmd_armed && !was_armed)
+                reply("Careful: this build of the game SENDS a line that "
+                      "starts with '!!' as chat - its own commands start with "
+                      "'/' now. Escape cancels it. The '!!' commands are off "
+                      "until they have a prefix the game keeps to itself.");
         } else if (g_cmd_samples < 2) {
             g_cmd_samples++;
         }
@@ -1018,7 +1051,14 @@ void poll_chatbox() {
         g_cmd_buf.clear();
         g_cmd_armed = false;
         g_cmd_samples = 0;
-        if (armed) run_command(buffered, settled);
+        if (armed && kCommandsStayLocal) {
+            run_command(buffered, settled);
+        } else if (armed) {
+            // Enter and Escape both empty the box and nothing here can tell
+            // them apart, so this says what is known and no more.
+            reply("Not run: '%s'. If that was Enter, the game sent it as a "
+                  "chat message.", buffered.c_str());
+        }
     }
 }
 
@@ -1044,15 +1084,17 @@ float frame_alpha() {
 }
 
 Color channel_color(const Line& l) {
-    if (l.host) return {0.35f, 0.78f, 1.00f, 1.0f};
+    // A line this module wrote itself is not one of the game's channels,
+    // so it takes the UI's own gold rather than borrowing a channel colour.
+    if (l.host) return theme::highlight;
     switch (l.channel) {
-        case kChatLocal:     return {0.93f, 0.93f, 0.86f, 1.0f};
-        case kChatAll:       return {0.52f, 0.78f, 1.00f, 1.0f};
-        case kChatAllSystem: return {0.40f, 0.86f, 0.78f, 1.0f};
-        case kChatPlayer:    return {1.00f, 0.60f, 0.90f, 1.0f};
-        case kChatGroup:     return {0.58f, 0.92f, 0.52f, 1.0f};
-        case kChatSystem:    return {0.98f, 0.78f, 0.38f, 1.0f};
-        default:             return {0.70f, 0.72f, 0.78f, 1.0f};
+        case kChatLocal:     return theme::hex(0xFFFFFF);  // @color-chat-local
+        case kChatAll:       return theme::hex(0xF1C4C4);  // @color-chat-all
+        case kChatAllSystem: return theme::hex(0xFFFF00);  // @color-chat-system
+        case kChatPlayer:    return theme::hex(0xFF80FF);  // @color-chat-player
+        case kChatGroup:     return theme::hex(0xAAAAFF);  // @color-chat-group
+        case kChatSystem:    return theme::hex(0xFFFF00);  // @color-chat-system
+        default:             return theme::hex(0xA5A5A5);  // @color-bad-bypassed
     }
 }
 
@@ -1222,7 +1264,7 @@ void build_line(const Line& l, std::vector<Atom>* out) {
     const Color chan = channel_color(l);
     const Color body = l.host ? chan
                      : l.sender.empty() ? chan
-                                        : Color{0.88f, 0.90f, 0.94f, 1.0f};
+                                        : theme::hud_ink;
     if (!l.host) {
         if (l.channel == kChatPlayer && l.mine && !l.other.empty()) {
             push_atom(out, "To", chan);
@@ -1242,14 +1284,12 @@ bool chip(const InputState& in, bool clicked, float x, float y, float w,
     const bool hot = in.mouse_x >= x && in.mouse_x < x + w &&
                      in.mouse_y >= y && in.mouse_y < y + kChipH;
     draw_rect(x, y, w, kChipH,
-              on ? Color{0.16f, 0.24f, 0.34f, 0.95f}
-                 : Color{0.10f, 0.11f, 0.15f, 0.95f});
+              on ? theme::hex(0x4A413C, 0.95f)
+                 : theme::hex(0x29241F, 0.95f));
     draw_rect_outline(x, y, w, kChipH, 1.0f,
-                      hot ? Color{0.45f, 0.62f, 0.82f, 1.0f}
-                          : Color{0.22f, 0.26f, 0.34f, 1.0f});
+                      hot ? theme::highlight : theme::hud_rim);
     draw_text(x + 6, y + 3, 11,
-              on ? Color{0.88f, 0.93f, 1.00f, 1.0f}
-                 : Color{0.42f, 0.46f, 0.54f, 1.0f},
+              on ? theme::hud_ink : theme::hud_faint,
               label);
     return clicked && in.click_x >= x && in.click_x < x + w &&
            in.click_y >= y && in.click_y < y + kChipH;
@@ -1273,6 +1313,22 @@ void chat_init() {
 
     const wchar_t* ini = g_ini_path.c_str();
     g_enabled = GetPrivateProfileIntW(L"chat", L"enabled", 1, ini) ? 1 : 0;
+    // Off means the feature is absent, not hidden.
+    //
+    // Everything past this point reads the game's chat: the ignore list, the
+    // log file, and then the poll thread resolving $ChatClient and decoding
+    // its history ten times a second. Hiding the window while still doing all
+    // of that is what enabled=0 used to mean, and it is not what anybody
+    // asking for chat to be off is asking for. Returning here leaves every
+    // other setting at its default and leaves g_settings_dirty clear, so
+    // chat_tick writes nothing and the values in the ini survive untouched.
+    if (!g_enabled) {
+        host_log("chat: off ([chat] enabled=0 in farever-modkit.ini) - not "
+                 "reading the game's chat at all: no history decode, no "
+                 "ignore list, no log, no chat thread. Set it to 1 and "
+                 "restart to bring it back.");
+        return;
+    }
     g_x = GetPrivateProfileIntW(L"chat", L"x", kUnplaced, ini);
     g_y = GetPrivateProfileIntW(L"chat", L"y", kUnplaced, ini);
     g_w = GetPrivateProfileIntW(L"chat", L"w", 0, ini);
@@ -1320,10 +1376,22 @@ void chat_init() {
     host_log("chat: %s, %d ignored, log %s, %s placement",
              g_enabled ? "on" : "off", (int)ignores, g_log ? "on" : "off",
              g_aligned ? "aligned" : "free");
+    if (!kCommandsStayLocal)
+        host_log("chat: the '!!' commands are OFF on this game build - its "
+                 "chat only treats '/' as a command prefix now and sends "
+                 "every other line, '!!...' included, as a chat message. Do "
+                 "not type them into the game's chat box.");
+}
+
+bool chat_enabled() {
+    return InterlockedCompareExchange(&g_enabled, 0, 0) != 0;
 }
 
 void chat_poll(bool in_world) {
     if (!g_cs_init) return;
+    // See chat_init: off means nothing here runs, the history read included.
+    if (!InterlockedCompareExchange(&g_enabled, 0, 0)) return;
+
     InterlockedExchange(&g_in_world, in_world ? 1 : 0);
 
     if (!in_world) {
@@ -1432,9 +1500,12 @@ void chat_draw(float screen_w, float screen_h) {
         if (holding) {
             const float w = 330, h = 24;
             const float x = 24, y = screen_h - h - 260;
-            draw_rect(x, y, w, h, {0.05f, 0.06f, 0.09f, frame_alpha()});
-            draw_text(x + 8, y + 5, 12, {0.55f, 0.60f, 0.70f, 1.0f},
-                      "Chat window off - type !!chat in the game's chat box.");
+            draw_rect(x, y, w, h, theme::hex(0x29241F, frame_alpha()));
+            draw_text(x + 8, y + 5, 12, theme::hud_soft,
+                      kCommandsStayLocal
+                          ? "Chat window off - type !!chat in the game's chat box."
+                          : "Chat window off - [chat] enabled=1 in the ini, "
+                            "then restart.");
         }
         return;
     }
@@ -1655,9 +1726,9 @@ void chat_draw(float screen_w, float screen_h) {
     // "Unknown chat command" echoes, which would otherwise show through.
     // Opaque by default, and it has to be: the game draws its own copy of
     // every one of these lines underneath, and the host cannot hide it.
-    draw_rect(x, y, w, h, {0.04f, 0.05f, 0.08f, frame_alpha()});
+    draw_rect(x, y, w, h, theme::hex(0x1E1915, frame_alpha()));
     if (holding)
-        draw_rect_outline(x, y, w, h, 1.0f, {0.35f, 0.75f, 1.0f, 0.8f});
+        draw_rect_outline(x, y, w, h, 1.0f, theme::hex(0xDDA14D, 0.8f));
 
     const float ts_w = timestamps ? measure_text(kSize, "00:00") + 7 : 0;
     const float tag_w = measure_text(kSize, "A*") + 8;
@@ -1695,7 +1766,7 @@ void chat_draw(float screen_w, float screen_h) {
                     _snprintf_s(clock, sizeof(clock), _TRUNCATE, "%02d:%02d",
                                 l.hh, l.mm);
                     draw_text(x + kPad, ycur, kSize,
-                              {0.40f, 0.44f, 0.52f, 1.0f}, clock);
+                              theme::hud_faint, clock);
                 }
                 Color tc = channel_color(l);
                 tc.r *= 0.85f;
@@ -1707,9 +1778,11 @@ void chat_draw(float screen_w, float screen_h) {
     }
 
     if (vis.empty() && holding) {
-        draw_text(x + kPad, top, 12, {0.45f, 0.50f, 0.60f, 1.0f},
-                  "Nothing to show yet - !!help in the game's chat box lists "
-                  "the commands.");
+        draw_text(x + kPad, top, 12, theme::hud_faint,
+                  kCommandsStayLocal
+                      ? "Nothing to show yet - !!help in the game's chat box "
+                        "lists the commands."
+                      : "Nothing to show yet.");
     }
 
     // How much is below the view, so scrolling back never feels like the
@@ -1721,8 +1794,8 @@ void chat_draw(float screen_w, float screen_h) {
         const float nw = measure_text(11, note);
         const float ny = bottom - 13;
         draw_rect(x + w - kPad - nw - 8, ny - 2, nw + 8, 14,
-                  {0.10f, 0.14f, 0.20f, 0.90f});
-        draw_text(x + w - kPad - nw - 4, ny, 11, {0.70f, 0.78f, 0.90f, 1.0f},
+                  theme::hex(0x4B433E, 0.90f));
+        draw_text(x + w - kPad - nw - 4, ny, 11, theme::hud_dim,
                   note);
     }
 
@@ -1777,10 +1850,10 @@ void chat_draw(float screen_w, float screen_h) {
         float py = cy - 4 - panel_h;
         if (py < y + kPad) py = y + kPad;
         const float pw = w - kPad * 2;
-        draw_rect(x + kPad, py, pw, panel_h, {0.02f, 0.03f, 0.05f, 0.97f});
+        draw_rect(x + kPad, py, pw, panel_h, theme::hud_deep);
         draw_rect_outline(x + kPad, py, pw, panel_h, 1.0f,
-                          {0.35f, 0.45f, 0.60f, 0.9f});
-        draw_text(x + kPad + 6, py + 3, 11, {0.60f, 0.68f, 0.80f, 1.0f},
+                          theme::hex(0x60534B, 0.9f));
+        draw_text(x + kPad + 6, py + 3, 11, theme::hud_soft,
                   n ? "Ignored - click a name to unignore"
                     : "Nobody is ignored. !!ignore <name> adds one.");
         float ry = py + 20;
@@ -1794,16 +1867,16 @@ void chat_draw(float screen_w, float screen_h) {
                              in.mouse_y >= ry && in.mouse_y < ry + rowh;
             if (hot)
                 draw_rect(x + kPad + 1, ry, pw - 2, rowh,
-                          {0.20f, 0.12f, 0.14f, 0.9f});
+                          theme::hex(0x5A2A28, 0.9f));
             draw_text(x + kPad + 8, ry + 2, 11,
                       hot ? Color{1.00f, 0.72f, 0.72f, 1.0f}
-                          : Color{0.80f, 0.84f, 0.92f, 1.0f},
+                          : theme::hud_ink_2,
                       who.c_str());
             if (hot) {
                 const char* hint = "click to remove";
                 const float hw = measure_text(10, hint);
                 draw_text(x + kPad + pw - hw - 8, ry + 3, 10,
-                          {0.70f, 0.50f, 0.50f, 1.0f}, hint);
+                          theme::hud_dim, hint);
             }
             if (clicked && in.click_x >= x + kPad &&
                 in.click_x < x + kPad + pw && in.click_y >= ry &&
@@ -1816,13 +1889,13 @@ void chat_draw(float screen_w, float screen_h) {
     // Asked to align and could not. Better said than silently ignored: the
     // window is somewhere the player put it, not where the game's box is.
     if (align_pref && !aligned) {
-        draw_text(x + kPad, y + kPad - 1, 11, {0.85f, 0.60f, 0.40f, 1.0f},
+        draw_text(x + kPad, y + kPad - 1, 11, theme::warning,
                   "The game's chat box did not read - placed freely.");
     }
     if (movable) {
         // The resize grip, and the only hint that the frame can be moved.
         const float g = 14;
-        draw_rect(x + w - g, y + h - g, g, g, {0.35f, 0.75f, 1.0f, 0.35f});
+        draw_rect(x + w - g, y + h - g, g, g, theme::hex(0xDDA14D, 0.35f));
     }
 }
 

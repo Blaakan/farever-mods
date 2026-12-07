@@ -90,6 +90,19 @@ function parse(path) {
   if (r.b.toString('ascii', 0, 3) !== 'HLB') throw new Error('not HashLink bytecode');
   r.p = 3;
   const version = r.u8();
+  // Bytecode 7 puts a fixed 24-byte prologue in front of the index stream:
+  // the file's own byte length, then a 16-byte build id
+  // (HL_BUILD_ID_SIZE, hashlink/src/hlmodule.h). The length is a free
+  // integrity check, and a worthwhile one - a half-written hlboot.dat
+  // otherwise desynchronises somewhere inside the string table and reports
+  // itself as a parser bug.
+  if (version >= 7) {
+    const declared = r.i32();
+    if (declared !== r.b.length)
+      throw new Error(
+        `hlboot.dat declares ${declared} bytes but the file is ${r.b.length}`);
+    r.p += 16;
+  }
   const flags = r.index();
   const hasDebug = (flags & 1) === 1;
   const nints = r.index();
@@ -184,6 +197,12 @@ function parse(path) {
           const nparams = r.index();
           const params = [];
           for (let pI = 0; pI < nparams; pI++) params.push(r.index());
+          // Bytecode 7 also names those parameters - one string index each,
+          // 0 for unnamed - and writes them only when the constructor takes
+          // any. Nothing here needs the names; skipping them is what keeps
+          // the rest of the type table aligned.
+          if (version >= 7)
+            for (let pI = 0; pI < nparams; pI++) r.index();
           t.constructs.push({ name, params });
         }
         break;

@@ -34,6 +34,27 @@ bool overlay_ready();
 using DrawFn = void (*)(float width, float height);
 void overlay_set_draw(DrawFn fn);
 
+// Hooks installed, every frame passed straight through: no pipeline, no
+// upload, no drawing. Separates "the hooks are in the vtable" from "the
+// overlay is doing work in them" without a second build. Call before
+// overlay_install().
+void overlay_set_passive();
+
+// Build and release the probe objects, patch nothing. Splits "a second D3D12
+// device came up next to the game's" from "the shared vtable was written to",
+// which passive does both of. Call before overlay_install().
+void overlay_set_probe_only();
+
+// A re-entrant Present forced the overlay out of the swap chain vtable, so
+// nothing is drawing. See overlay_repatch().
+bool overlay_unhooked();
+
+// Re-take slot 8 after backing out of it. False if it is not ours to retake.
+bool overlay_repatch();
+
+// Stop trying, and say why in the log.
+void overlay_give_up();
+
 // The size of the last frame presented, from any thread. False before the
 // first one. Anything that has to relate the game's own UI to screen pixels
 // off the render thread needs this - the map hit test, which runs on the pose

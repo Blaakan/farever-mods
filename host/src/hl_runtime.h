@@ -7,6 +7,29 @@
 // is patched. They only change if the game ships a new HashLink build, which
 // tools/update.mjs checks for by hashing libhl.dll.
 //
+// It has, twice. The October 2026 build ships HashLink 2.0.0, and every
+// offset and kind below was read again out of that libhl.dll's own code -
+// hl_type_name, hl_type_super, hl_type_get_global, hl_alloc_array,
+// hl_make_dyn, hl_alloc_virtual, hl_init_virtual, hl_to_virtual,
+// hl_alloc_enum, hl_init_enum and the hb* map functions - and none of them
+// moved. hl_get_obj_rt now rounds an object's size up to its largest field,
+// but a subclass still starts at its parent's unpadded size, so the field
+// offsets tools/scan-hltypes.mjs derives are laid out as before.
+//
+// The December 2026 build bumped libhl.dll again, and it is still HashLink
+// 2.0.0 - it is the bytecode that moved, to version 7. Checked two ways
+// rather than assumed. Every struct below was compared field by field
+// against HashLink 2.0.0's own headers (hl_type and vdynamic and varray and
+// vvirtual and hl_type_virtual in src/hl.h, hl_type_obj and hl_obj_field
+// there too, and t_map in src/std/maps.h), and all of them agree. The map
+// layout, which is the one read out of the DLL rather than out of a header,
+// was then confirmed in the shipped binary: hl_hbsize is three bytes long,
+// "mov eax,[rcx+0x34]" followed by a ret, and hl_hbkeys and hl_hbvalues both
+// open with "mov edi,[rcx+0x34]" - so nentries is still at +0x34 and the
+// rest of that struct is ordered as upstream declares it.
+//
+// Read, not watched: no game ran for either check.
+//
 // Everything here is READ-ONLY. Nothing in this host ever writes to the game.
 // ---------------------------------------------------------------------------
 #pragma once

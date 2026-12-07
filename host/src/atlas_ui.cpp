@@ -14,6 +14,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,7 @@
 #include "overlay.h"
 #include "players.h"
 #include "routes.h"
+#include "theme.h"
 
 namespace fmk {
 
@@ -338,39 +340,119 @@ DWORD g_ready_tick = 0;                  // for the F8 discoverability hint
 
 // --- style ------------------------------------------------------------------
 
-const Color kBg        {0.055f, 0.065f, 0.095f, 0.94f};
-const Color kBgTitle   {0.09f, 0.11f, 0.16f, 1.0f};
-const Color kEdge      {0.35f, 0.75f, 1.0f, 0.9f};
-const Color kText      {0.92f, 0.93f, 0.96f, 1.0f};
-const Color kTextDim   {0.62f, 0.65f, 0.72f, 1.0f};
-const Color kTextFaint {0.42f, 0.44f, 0.50f, 1.0f};
-const Color kAccent    {0.35f, 0.75f, 1.0f, 1.0f};
-const Color kTabOn     {0.16f, 0.22f, 0.32f, 1.0f};
-const Color kTabOff    {0.08f, 0.10f, 0.15f, 1.0f};
-const Color kCellBg    {0.10f, 0.11f, 0.15f, 1.0f};
-const Color kMissTint  {0.34f, 0.34f, 0.38f, 0.9f};
-const Color kMissEdge  {0.20f, 0.21f, 0.26f, 1.0f};
-const Color kOwnTint   {1.0f, 1.0f, 1.0f, 1.0f};
-const Color kAcquire   {0.55f, 0.85f, 0.75f, 1.0f};
+// Names the drawing code already used, pointed at the game's own palette in
+// theme.h. Keeping the names is deliberate: what changed is which game this
+// window looks like it belongs to, not what any of these mean.
+const Color kBg        = theme::body;
+const Color kBgTitle   = theme::header;
+const Color kEdge      = theme::body_rim;
+const Color kText      = theme::ink;
+const Color kTextDim   = theme::ink_soft;
+const Color kTextFaint = theme::ink_faint;
+const Color kAccent    = theme::highlight;
+const Color kTabOn     = theme::button_hot;
+const Color kTabOff    = theme::button;
+const Color kCellBg    = theme::inner;
+// A missing item's well, sunk a shade below @colkit-bg-inner. Not from the
+// stylesheet - the game has no "empty collection slot" of its own - but
+// darkening the well rather than only the icon is what makes an uncollected
+// cell read as empty at a glance instead of as a cell whose icon happens to
+// be dark.
+const Color kCellBgMiss = theme::hex(0xC2ABA1);
+const Color kOwnTint   = theme::hex(0xFFFFFF);
+// Missing items are a dark silhouette sunk in that well.
+//
+// Two levers, and both matter. The multiply decides how much of the icon's
+// own brightness survives, and a neutral one scales all three channels
+// alike - so by itself it leaves a red icon red and merely dimmer, which
+// reads as lighting rather than absence. Alpha decides how far the result is
+// pulled toward the well's warm neutral, and that is what compresses
+// saturation and contrast together.
+//
+// The first attempt used a near-opaque multiply and kept every hue. The
+// second overcorrected: a light fade at 0.38 was legible on its own but sat
+// too close to the parchment to pick out while scanning down a grid. What
+// reads is a dark neutral held at high alpha - the icon keeps its shape,
+// loses most of its luminance and nearly all of its hue, and a collected one
+// beside it is unmistakable at full colour. The border says the same thing a
+// second way: 1px faint here against 2px of rarity colour for a collected
+// one.
+const Color kMissTint  = theme::hex(0x4F4C4A, 0.72f);
+const Color kMissEdge  = theme::rarity_slot[0];
+// Acquisition lines are directions to go somewhere, which is what
+// @color-text-objective is for in the game's own text.
+const Color kAcquire   = theme::objective;
 
-const Color kRarity[5] = {
-    {0.92f, 0.92f, 0.92f, 1.0f},     // common - white
-    {0.35f, 0.82f, 0.35f, 1.0f},     // uncommon - green
-    {0.36f, 0.58f, 1.0f, 1.0f},      // rare - blue
-    {0.72f, 0.42f, 0.92f, 1.0f},     // epic - purple
-    {1.0f, 0.73f, 0.25f, 1.0f},      // legendary - gold
-};
+// Rarity on this window's parchment ground - see theme.h on why the game's
+// own @rarity-* set cannot be used directly for text here.
+const Color* const kRarity = theme::rarity_ink;
 const char* kRarityName[5] = {"Common", "Uncommon", "Rare", "Epic", "Legendary"};
 
-// Window metrics.
-constexpr float kTitleH = 34;
+// Window metrics. The header is the game's own window-header height and the
+// item cell its own @item-size, so the two things a player compares against
+// the game's windows without thinking about it are the same size.
+constexpr float kTitleH = theme::header_h;
 constexpr float kTabsH = 30;
 constexpr float kPad = 12;
-constexpr float kIcon = 48;
+constexpr float kIcon = theme::item_size;
 constexpr float kGap = 8;
 constexpr float kStride = kIcon + kGap;
-constexpr float kWinW = 985;
-constexpr float kWinH = 660;
+constexpr float kWinW = 1120;
+constexpr float kWinH = 700;
+
+// --- the game's window chrome, drawn rather than textured -------------------
+//
+// `UI/Window/background03.png` is a rounded rectangle and nothing else: a
+// #e6cfc6 fill, a six-pixel #ceb7aa rim, a two-pixel #b08f80 line inside
+// that, and a corner of radius seven. Having read those numbers off the
+// pixels there is nothing left for a texture to carry, so the panel is built
+// out of spans instead - which costs no asset in the release, no DDS format
+// in the overlay, and no install step.
+
+// The window itself. Three nested rounded rectangles, in the three colours
+// background03.png is made of.
+void draw_panel(float x, float y, float w, float h) {
+    const float r = theme::panel_radius;
+    // @shadow-window is 0 3 8 3 rgba(0,0,0,0.30): offset down by three,
+    // spread by three. Two soft rings read as that without a blur.
+    draw_round_rect(x - 2, y + 1, w + 4, h + 4, r + 2, theme::hex(0x000000, 0.10f));
+    draw_round_rect(x - 1, y + 2, w + 2, h + 3, r + 1, theme::hex(0x000000, 0.14f));
+
+    draw_round_rect(x, y, w, h, r, theme::body_rim);
+    draw_round_rect(x + 6, y + 6, w - 12, h - 12, r - 2, theme::hex(0xB08F80));
+    draw_round_rect(x + 8, y + 8, w - 16, h - 16, r - 4, theme::body);
+}
+
+// `window-header` is header_tooltip.png tinted @colkit-1. That texture is
+// flat white with a linear alpha ramp across its width and `hold-size: 18`
+// at the ends, so the band is the tint at full strength with both ends
+// falling away over eighteen pixels. Drawn as the solid middle plus a short
+// ramp either side.
+void draw_header_band(float x, float y, float w, float h) {
+    constexpr float hold = 18;
+    const Color c = theme::header;
+    if (w <= 2 * hold) {
+        draw_rect(x, y, w, h, c);
+        return;
+    }
+    draw_rect(x + hold, y, w - 2 * hold, h, c);
+    const int steps = (int)hold;
+    for (int i = 0; i < steps; i++) {
+        const float a = (float)(i + 1) / hold;
+        draw_rect(x + i, y, 1, h, {c.r, c.g, c.b, a});
+        draw_rect(x + w - i - 1, y, 1, h, {c.r, c.g, c.b, a});
+    }
+}
+
+// `#bannerShadow` under the game's own window headers: a 12-pixel gradient
+// from nothing to 12% black, which is what keeps a header from looking
+// pasted onto the body.
+void draw_header_shadow(float x, float y, float w) {
+    for (int i = 0; i < 12; i++) {
+        const float a = 0.12f * (1.0f - (float)i / 12.0f);
+        draw_rect(x, y + i, w, 1, theme::hex(0x000000, a));
+    }
+}
 
 // --- helpers ----------------------------------------------------------------
 
@@ -819,7 +901,8 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
         nav_format_distance(live.data(), (int)live.size(),
                             track_dist, sizeof(track_dist));
 
-    float th = pad + 20 /*name*/ + 17 /*status line*/;
+    constexpr float head_h = 26;
+    float th = 2 + head_h + 6 /*name block*/ + 17 /*status line*/;
     th += copy_lines.size() * 16.0f;
     if (!desc_lines.empty()) th += 6 + desc_lines.size() * 16.0f;
     if (!acq_lines.empty()) th += 6 + 16 /*header*/ + acq_lines.size() * 16.0f;
@@ -837,12 +920,22 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
 
     const int rar = owned && owned->best_rarity >= 0 ? owned->best_rarity
                                                      : e.rarity;
-    draw_rect(tx, ty, tw, th, {0.03f, 0.04f, 0.06f, 0.97f});
-    draw_rect_outline(tx, ty, tw, th, 1.5f, owned ? kRarity[rar] : kMissEdge);
+    // The game prints an item's name on a block of its rarity's own colour
+    // and nowhere else - which is exactly why @rarity-common can be
+    // near-white. Doing the same here keeps the game's rarity palette usable
+    // at full strength on the one line where rarity matters most.
+    draw_round_rect(tx, ty, tw, th, theme::tip_radius, theme::body_rim);
+    draw_round_rect(tx + 2, ty + 2, tw - 4, th - 4, theme::tip_radius,
+                    theme::body);
+    draw_round_rect(tx + 2, ty + 2, tw - 4, head_h, theme::tip_radius,
+                    theme::rarity_block[rar]);
+    draw_rect(tx + 2, ty + head_h, tw - 4, 1, theme::body_rim);
+    draw_rect_outline(tx, ty, tw, th, 1.5f,
+                      owned ? theme::rarity_slot[rar] : kMissEdge);
 
-    float yy = ty + pad;
-    draw_text(tx + pad, yy, name_sz, kRarity[rar], e.name.c_str());
-    yy += 20;
+    float yy = ty + 2 + (head_h - name_sz) * 0.5f;
+    draw_text(tx + pad, yy, name_sz, theme::rarity_name[rar], e.name.c_str());
+    yy = ty + 2 + head_h + 6;
 
     // When stacks exist they can differ in rarity, so the aggregate line
     // stays rarity-free and each stack line carries its own. Collection
@@ -875,7 +968,7 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
         else
             _snprintf_s(status, sizeof(status), _TRUNCATE, "Not learned yet");
         draw_text(tx + pad, yy, small_sz,
-                  who.empty() ? kTextDim : Color{0.45f, 0.85f, 0.45f, 1.0f},
+                  who.empty() ? kTextDim : theme::good_ink,
                   status);
     } else if (e.cat == kRunesCat) {
         // A rune is one-use and one-pickup, so "who has it" is the question -
@@ -896,7 +989,7 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
         else
             _snprintf_s(status, sizeof(status), _TRUNCATE, "Not learned yet");
         draw_text(tx + pad, yy, small_sz,
-                  who.empty() ? kTextDim : Color{0.45f, 0.85f, 0.45f, 1.0f},
+                  who.empty() ? kTextDim : theme::good_ink,
                   status);
     } else if (e.cat == kCreaturesCat) {
         // The bestiary counts encounters, not possessions.
@@ -908,7 +1001,7 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
             _snprintf_s(status, sizeof(status), _TRUNCATE,
                         "Not yet encountered");
         draw_text(tx + pad, yy, small_sz,
-                  owned ? Color{0.45f, 0.85f, 0.45f, 1.0f} : kTextDim, status);
+                  owned ? theme::good_ink : kTextDim, status);
     } else if (owned) {
         if (owned->copies.empty())
             sprintf_s(status, "Owned - %s", kRarityName[rar]);
@@ -916,7 +1009,7 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
             sprintf_s(status, "Owned x%d", owned->total);
         else
             sprintf_s(status, "Owned");
-        draw_text(tx + pad, yy, small_sz, {0.45f, 0.85f, 0.45f, 1.0f}, status);
+        draw_text(tx + pad, yy, small_sz, theme::good_ink, status);
     } else if (e.cat < kFirstItemCat) {
         sprintf_s(status, "Not collected - %s", kRarityName[rar]);
         draw_text(tx + pad, yy, small_sz, kTextDim, status);
@@ -943,7 +1036,7 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
     }
     if (!acq_lines.empty()) {
         yy += 6;
-        draw_text(tx + pad, yy, body_sz, kAccent, "How to get:");
+        draw_text(tx + pad, yy, body_sz, kTextDim, "How to get:");
         yy += 16;
         for (const auto& l : acq_lines) {
             draw_text(tx + pad + 10, yy, body_sz, kAcquire, l.c_str());
@@ -956,7 +1049,7 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
             char line[128];
             _snprintf_s(line, sizeof(line), _TRUNCATE, "Nearest: %s",
                         track_dist);
-            draw_text(tx + pad, yy, body_sz, kAccent, line);
+            draw_text(tx + pad, yy, body_sz, theme::currency, line);
             yy += 16;
         }
         // Only offer what a click would actually do. With every source spent
@@ -966,14 +1059,14 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
         // sources being gone. Stopping is still offered, because stopping
         // still works.
         if (tracked)
-            draw_text(tx + pad, yy, small_sz, {1.0f, 0.75f, 0.35f, 1.0f},
+            draw_text(tx + pad, yy, small_sz, theme::currency,
                       "Tracking - click to stop");
         else if (!live.empty())
-            draw_text(tx + pad, yy, small_sz, {0.55f, 0.60f, 0.70f, 1.0f},
+            draw_text(tx + pad, yy, small_sz, kTextDim,
                       "Click to track this location");
         yy += 16;
         if (!live.empty())
-            draw_text(tx + pad, yy, small_sz, {0.45f, 0.50f, 0.60f, 1.0f},
+            draw_text(tx + pad, yy, small_sz, kTextFaint,
                       "Ctrl+click: add to route   Shift: add first");
         yy += 16;
         if (spent) {
@@ -998,7 +1091,7 @@ void draw_tooltip(const Entry& e, const Owned* owned, const char* track_key,
                             "%d quest source%s listed above - not tracked, "
                             "the game does not record which you finished",
                             quests, quests == 1 ? "" : "s");
-            draw_text(tx + pad, yy, small_sz, {0.55f, 0.60f, 0.45f, 1.0f},
+            draw_text(tx + pad, yy, small_sz, kTextFaint,
                       line);
             yy += 16;
         }
@@ -1106,7 +1199,7 @@ bool mastery_row_by_id(const std::string& id, const OwnSnap* snap,
 // the next one" and hides the only question worth asking of a weapon you
 // have not touched in a week, which is how much of it is left.
 void draw_mastery_bar(const MasteryRow& r, float x, float y, float w, float h) {
-    const Color empty{0.09f, 0.10f, 0.14f, 1.0f};
+    const Color empty = theme::inner;
     if (r.levels <= 0) {
         draw_rect(x, y, w, h, empty);
         draw_text(x + 8, y + (h - 11) * 0.5f, 11, kTextFaint,
@@ -1248,15 +1341,15 @@ void mastery_hud_draw(const InputState& in, bool clicked, float screen_w,
 
     if (movable) {
         draw_rect(x - pad, y - pad, w + 2 * pad, h + 2 * pad,
-                  {0.05f, 0.06f, 0.09f, 0.80f});
+                  theme::hud_panel);
         draw_rect_outline(x - pad, y - pad, w + 2 * pad, h + 2 * pad, 1.0f,
-                          {0.35f, 0.75f, 1.0f, 0.8f});
+                          theme::hex(0xDDA14D, 0.8f));
     }
 
     // Name on the left, the numbers on the right, the way the game labels its
     // own bars - then the track underneath, full width.
     const float bar_x = x + icon + gap;
-    draw_text(bar_x, y, text_sz, {0.88f, 0.91f, 0.96f, 1.0f},
+    draw_text(bar_x, y, text_sz, theme::hud_ink,
               fit_text(row->e->name, text_sz, bar_w * 0.6f).c_str());
 
     // Only ever a partly-filled track gets here, so there is always a next
@@ -1265,7 +1358,7 @@ void mastery_hud_draw(const InputState& in, bool clicked, float screen_w,
     _snprintf_s(right, sizeof(right), _TRUNCATE, "%d/%d  -  %d to next",
                 row->points, row->levels, row->per - (row->kills % row->per));
     const float rw = measure_text(text_sz, right);
-    draw_text(bar_x + bar_w - rw, y, text_sz, {0.62f, 0.68f, 0.78f, 1.0f},
+    draw_text(bar_x + bar_w - rw, y, text_sz, theme::hex(0xB79882),
               right);
 
     const float by = y + text_sz + 3 * scale;
@@ -1367,8 +1460,10 @@ void mastery_draw(const InputState& in, float x, float y, float w, float h,
         // these is live right now.
         const bool equipped = !snap->active_weapon.empty() &&
                               r.e->id == snap->active_weapon;
-        if (equipped) draw_rect(x, ry, w, kRowH - 2, {0.13f, 0.22f, 0.32f, 1.0f});
-        else if (hot) draw_rect(x, ry, w, kRowH - 2, {0.12f, 0.14f, 0.20f, 1.0f});
+        if (equipped)
+            draw_rect(x, ry, w, kRowH - 2, theme::hex(0xD8BFB0));
+        else if (hot)
+            draw_rect(x, ry, w, kRowH - 2, theme::hex(0xDEC5B8));
         if (equipped) draw_rect(x, ry, 3, kRowH - 2, kAccent);
 
         // A weapon can be mastered and not owned - sold, or left on another
@@ -1403,11 +1498,11 @@ void mastery_draw(const InputState& in, float x, float y, float w, float h,
     if (max_scroll > 0) {
         const float track_x = x + w + 4;
         const float total_h = rows.size() * kRowH;
-        draw_rect(track_x, list_y, 6, list_h, {0.10f, 0.11f, 0.16f, 1.0f});
+        draw_rect(track_x, list_y, 6, list_h, theme::inner);
         const float thumb_h = list_h * (list_h / total_h);
         const float thumb_y =
             list_y + (list_h - thumb_h) * (g_mastery_scroll / max_scroll);
-        draw_rect(track_x, thumb_y, 6, thumb_h, {0.30f, 0.38f, 0.52f, 1.0f});
+        draw_rect(track_x, thumb_y, 6, thumb_h, theme::button);
     }
 }
 
@@ -1768,7 +1863,7 @@ void atlas_ui_draw(float screen_w, float screen_h) {
         g_dragging = false;
         // Discoverability: a quiet hint for the first minute of a session.
         if (GetTickCount() - g_ready_tick < 60000) {
-            draw_text(24, screen_h - 46, 13, {0.7f, 0.75f, 0.85f, 0.65f},
+            draw_text(24, screen_h - 46, 13, theme::hex(0xEFD5C1, 0.65f),
                       "F8 - Collection Atlas");
         }
         return;
@@ -1811,28 +1906,39 @@ void atlas_ui_draw(float screen_w, float screen_h) {
     if (tab < 0 || tab >= kTabs) tab = 0;
 
     // --- chrome -------------------------------------------------------------
-    draw_rect(wx, wy, win_w, win_h, kBg);
-    draw_rect(wx, wy, win_w, kTitleH, kBgTitle);
-    draw_rect_outline(wx, wy, win_w, win_h, 1.5f, kEdge);
-    draw_text(wx + kPad, wy + 8, 16, kText, "Collection Atlas");
+    // The window, then its header inside the panel's own border, then the
+    // gradient the game puts under a header. Laid out the way the game lays
+    // one out: what the window is in the middle, the close cross on the
+    // right, and what it is showing you on the left.
+    draw_panel(wx, wy, win_w, win_h);
+
+    const float hdr_x = wx + 10, hdr_w = win_w - 20;
+    const float hdr_y = wy + 8, hdr_h = kTitleH - 8;
+    draw_header_band(hdr_x, hdr_y, hdr_w, hdr_h);
+    draw_header_shadow(hdr_x, wy + kTitleH, hdr_w);
+
+    {
+        const char* title = "Collection Atlas";
+        const float tw0 = measure_text(16, title);
+        draw_text(wx + (win_w - tw0) * 0.5f, hdr_y + (hdr_h - 16) * 0.5f, 16,
+                  theme::ink_soft, title);
+    }
 
     if (own && !own->character.empty()) {
         // The name comes out of game memory - truncate, never abort.
         char who[80];
         _snprintf_s(who, sizeof(who), _TRUNCATE,
                     "%s + bank + offline characters", own->character.c_str());
-        float ww = measure_text(12, who);
-        draw_text(wx + win_w - 40 - ww, wy + 11, 12, kTextFaint, who);
+        draw_text(hdr_x + 10, hdr_y + (hdr_h - 12) * 0.5f, 12, kTextFaint, who);
     }
 
-    // Close button.
-    const float cx0 = wx + win_w - 32, cy0 = wy + 7;
+    // The game's close button is a tinted cross with its background turned
+    // off, so this one is too - no box around it.
+    const float cx0 = wx + win_w - 32, cy0 = wy + 10;
     const bool close_hot = in.mouse_x >= cx0 && in.mouse_x < cx0 + 20 &&
                            in.mouse_y >= cy0 && in.mouse_y < cy0 + 20;
-    draw_rect(cx0, cy0, 20, 20,
-              close_hot ? Color{0.75f, 0.25f, 0.25f, 1.0f}
-                        : Color{0.18f, 0.20f, 0.28f, 1.0f});
-    draw_text(cx0 + 5.5f, cy0 + 1.5f, 14, kText, "x");
+    draw_text(cx0 + 5.0f, cy0, 15,
+              close_hot ? theme::danger : theme::ink_faint, "x");
     if (clicked && in.click_x >= cx0 && in.click_x < cx0 + 20 &&
         in.click_y >= cy0 && in.click_y < cy0 + 20) {
         input_set_visible(false);
@@ -1896,11 +2002,18 @@ void atlas_ui_draw(float screen_w, float screen_h) {
         const float tw = tab_bw[c];
         const bool hot = in.mouse_x >= bx && in.mouse_x < bx + tw &&
                          in.mouse_y >= by && in.mouse_y < by + tab_row_h;
-        draw_rect(bx, by, tw, tab_row_h,
-                  c == tab ? kTabOn : (hot ? Color{0.12f, 0.15f, 0.22f, 1.0f}
-                                           : kTabOff));
-        if (c == tab) draw_rect(bx, by + tab_row_h - 2, tw, 2, kAccent);
-        draw_text(bx + 9, by + 4, 13, c == tab ? kText : kTextDim, labels[c]);
+        // .tab-generic, as the game writes it: the chosen tab is the LIGHT
+        // one with dark ink, the rest are @colkit-4 with their labels white
+        // and slightly transparent. The gold underline is this window's
+        // addition - the strip here wraps over three rows, so it has to
+        // answer "which page am I on" from further away than the game's own
+        // single row of four ever does.
+        const bool on = (c == tab);
+        draw_round_rect(bx, by, tw, tab_row_h, theme::tab_radius,
+                        on ? theme::tab_on : (hot ? theme::tab_hot : theme::tab));
+        if (on) draw_rect(bx + 5, by + tab_row_h - 3, tw - 10, 2, kAccent);
+        draw_text(bx + 9, by + 4, 13, on ? theme::tab_on_ink : theme::tab_ink,
+                  labels[c]);
         if (clicked && in.click_x >= bx && in.click_x < bx + tw &&
             in.click_y >= by && in.click_y < by + tab_row_h) {
             tab = c;
@@ -1986,10 +2099,10 @@ void atlas_ui_draw(float screen_w, float screen_h) {
         }
     }
 
-    draw_rect(sb_x, sb_y, sb_w, sb_h, {0.03f, 0.04f, 0.06f, 1.0f});
+    draw_round_rect(sb_x, sb_y, sb_w, sb_h, theme::tip_radius, theme::field);
     draw_rect_outline(sb_x, sb_y, sb_w, sb_h, 1.0f,
                       g_search_focus ? kAccent
-                                     : (sb_hot ? kTextDim : kMissEdge));
+                                     : (sb_hot ? theme::ink_soft : kMissEdge));
     if (g_search.empty() && !g_search_focus) {
         draw_text(sb_x + 7, sb_y + 4, 13, kTextFaint,
                   "Search all pages - click here");
@@ -2001,8 +2114,8 @@ void atlas_ui_draw(float screen_w, float screen_h) {
     // A clear button, once there is something to clear.
     if (!g_search.empty()) {
         const float cx1 = sb_x + sb_w + 6;
-        draw_rect(cx1, sb_y, 22, sb_h, {0.18f, 0.20f, 0.28f, 1.0f});
-        draw_text(cx1 + 7, sb_y + 4, 13, kText, "x");
+        draw_chip(cx1, sb_y, 22, sb_h, theme::button, false);
+        draw_text(cx1 + 7, sb_y + 4, 13, theme::on_dark, "x");
         if (clicked && in.click_x >= cx1 && in.click_x < cx1 + 22 &&
             in.click_y >= sb_y && in.click_y < sb_y + sb_h) {
             g_search.clear();
@@ -2041,13 +2154,10 @@ void atlas_ui_draw(float screen_w, float screen_h) {
                 const bool on = has_filter(tab, t);
                 const bool hot = in.mouse_x >= px && in.mouse_x < px + cw &&
                                  in.mouse_y >= py && in.mouse_y < py + row_h;
-                draw_rect(px, py, cw, row_h,
-                          on ? Color{0.20f, 0.34f, 0.50f, 1.0f}
-                             : (hot ? Color{0.14f, 0.16f, 0.23f, 1.0f}
-                                    : Color{0.09f, 0.10f, 0.15f, 1.0f}));
+                draw_chip(px, py, cw, row_h,
+                          (on || hot) ? kTabOn : kTabOff, false);
                 if (on) draw_rect_outline(px, py, cw, row_h, 1.0f, kAccent);
-                draw_text(px + 7, py + 3, 12, on ? kText : kTextDim,
-                          label.c_str());
+                draw_text(px + 7, py + 3, 12, theme::on_dark, label.c_str());
                 if (clicked && in.click_x >= px && in.click_x < px + cw &&
                     in.click_y >= py && in.click_y < py + row_h) {
                     toggle_filter(tab, t);
@@ -2126,7 +2236,11 @@ void atlas_ui_draw(float screen_w, float screen_h) {
             const float clip0 = content_y, clip1 = content_y + content_h;
             float by0 = y < clip0 ? clip0 : y;
             float by1 = (y + kIcon) > clip1 ? clip1 : y + kIcon;
-            if (by1 > by0) draw_rect(x, by0, kIcon, by1 - by0, kCellBg);
+            // @colkit-bg-inner, which is what the game puts behind an item
+            // slot - a well sunk into the panel rather than a tile on it.
+            if (by1 > by0)
+                draw_rect(x, by0, kIcon, by1 - by0,
+                          owned ? kCellBg : kCellBgMiss);
             draw_icon_clipped(e, x, y, kIcon, clip0, clip1,
                               owned ? kOwnTint : kMissTint);
 
@@ -2135,7 +2249,12 @@ void atlas_ui_draw(float screen_w, float screen_h) {
             if (owned) {
                 const int rar = owned->best_rarity >= 0 ? owned->best_rarity
                                                         : e.rarity;
-                draw_cell_border(x, y, kIcon, 2, clip0, clip1, kRarity[rar]);
+                // An item slot outlines itself in the rarity's slot colour,
+                // not in the colour the rarity's *name* is printed in - two
+                // different sets in rarity.less, and the slot one is the one
+                // that has to hold up against a parchment ground.
+                draw_cell_border(x, y, kIcon, 2, clip0, clip1,
+                                 theme::rarity_slot[rar]);
             } else {
                 draw_cell_border(x, y, kIcon, 1, clip0, clip1, kMissEdge);
             }
@@ -2181,11 +2300,11 @@ void atlas_ui_draw(float screen_w, float screen_h) {
     // Scrollbar.
     if (max_scroll > 0) {
         const float track_x = wx + win_w - kPad + 2;
-        draw_rect(track_x, content_y, 6, content_h, {0.10f, 0.11f, 0.16f, 1.0f});
+        draw_rect(track_x, content_y, 6, content_h, theme::inner);
         const float thumb_h = content_h * (content_h / total_h);
         const float thumb_y = content_y + (content_h - thumb_h) *
                                            (scroll / max_scroll);
-        draw_rect(track_x, thumb_y, 6, thumb_h, {0.30f, 0.38f, 0.52f, 1.0f});
+        draw_rect(track_x, thumb_y, 6, thumb_h, theme::button);
     }
 
     // Hover highlight + tooltip last, above everything. The outline only
@@ -2274,7 +2393,10 @@ void atlas_ui_draw_icon(int icon, float x, float y, float size, float alpha) {
 }
 
 Color atlas_ui_rarity_color(int rarity) {
-    return kRarity[rarity >= 0 && rarity <= 4 ? rarity : 0];
+    // Callers draw over the world, not on this window's parchment, so this
+    // is the game's @rarity-* set rather than the darkened rarity_ink the
+    // grid above uses. See theme.h.
+    return theme::rarity_name[rarity >= 0 && rarity <= 4 ? rarity : 0];
 }
 
 }  // namespace fmk

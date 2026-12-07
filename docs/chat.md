@@ -90,10 +90,10 @@ resolved, because putting one of four swords on your clipboard on your behalf
 is worse than saying the name was not specific enough.
 
 It searches the name and not the id for a reason worth stating: an id is not
-the name with the spaces taken out. `Credence` is `Bow_Craft`. Only **182 of
-the 1639 entries** — one in nine — have an id that can be derived from their
+the name with the spaces taken out. `Credence` is `Bow_Craft`. Only **385 of
+the 2510 entries** — one in six — have an id that can be derived from their
 name at all, so an earlier version that transformed the typed name into a
-candidate id failed for the other eight. Ids are still accepted, so
+candidate id failed for the other five. Ids are still accepted, so
 `!!link Bow_Craft` works too.
 
 Replies are drawn in the window in blue, tagged `!!`, and are never filtered by
@@ -383,13 +383,14 @@ behind it because an id typed deliberately should still work.
 
 **The ids are mostly not the display names.** An earlier version of this page
 said they were the display names with the spaces taken out; check it and they
-are not. Of the 1639 entries in a generated `farever-atlas.tsv`, **182 — about
-one in nine — have an id that a typed display name derives.** Where it holds
-is gathered materials (41 of 93), recipes (60 of 190) and consumables (35 of
-87): `Copper Ore` really is `CopperOre`, `Health Potion` really is
-`HealthPotion`. Where it does not hold is everything cosmetic and everything
-equipped — **not one** of the 428 appearances, 64 mounts, 73 pets, 68 gliders
-or 37 weapons is reachable by name, and only 7 of 252 creatures are. Those
+are not. Of the 2510 entries in a generated `farever-atlas.tsv`, **385 — about
+one in six — have an id that a typed display name derives.** Where it holds is
+the Misc page (155 of 188), recipes (84 of 291), materials (55 of 141) and
+consumables (38 of 120): `Copper Ore` really is `CopperOre`, `Health Potion`
+really is `HealthPotion`. Where it does not hold is everything cosmetic and
+everything equipped — **not one** of the 95 mounts, 107 pets or 100 gliders is
+reachable by name, two of the 762 appearances are, and only 3 of 50 weapons
+and 9 of 347 creatures are. Those
 carry internal ids: *Abyssal Shoulderplates* is `Shoulders_RManfish_FigAss`.
 
 That is what step 1 is the answer to: the name you would type now matches

@@ -29,6 +29,7 @@
 #include "hl_reader.h"
 #include "navigator.h"
 #include "overlay.h"
+#include "theme.h"
 #include "players.h"
 
 namespace fmk {
@@ -257,15 +258,15 @@ DWORD g_toast_tick = 0;
 LONG g_view_sort = -1;
 LONG g_view_rev = -1;
 
-const Color kName{0.90f, 0.93f, 0.98f, 1.0f};
-const Color kDim{0.48f, 0.53f, 0.63f, 1.0f};
-const Color kFaint{0.40f, 0.45f, 0.55f, 1.0f};
-const Color kAccent{0.35f, 0.75f, 1.0f, 1.0f};
-const Color kParty{0.45f, 0.80f, 0.55f, 1.0f};
+const Color kName = theme::ink;
+const Color kDim = theme::ink_soft;
+const Color kFaint = theme::ink_faint;
+const Color kAccent = theme::highlight;
+const Color kParty = theme::good_ink;
 // Deliberately neither of the two above: being followed is not being you and
 // not being in your party, and three markers that share a colour are one
 // marker.
-const Color kFollow{0.95f, 0.74f, 0.35f, 1.0f};
+const Color kFollow = theme::currency;
 
 void toast(const char* fmt, ...) {
     char buf[256];
@@ -332,16 +333,12 @@ bool button(const InputState& in, bool clicked, float x, float y, float w,
             float h, const char* label, bool enabled, Color on) {
     const bool hot = enabled && in.mouse_x >= x && in.mouse_x < x + w &&
                      in.mouse_y >= y && in.mouse_y < y + h;
-    Color bg = enabled ? (hot ? on : Color{0.14f, 0.17f, 0.24f, 1.0f})
-                       : Color{0.09f, 0.10f, 0.14f, 1.0f};
-    draw_rect(x, y, w, h, bg);
-    draw_rect_outline(x, y, w, h, 1.0f,
-                      enabled ? Color{0.30f, 0.38f, 0.52f, 1.0f}
-                              : Color{0.16f, 0.18f, 0.24f, 1.0f});
+    const Color bg = enabled ? (hot ? on : theme::button) : theme::locked;
+    draw_round_rect(x, y, w, h, theme::btn_radius, bg);
     const float tw = measure_text(12, label);
     draw_text(x + (w - tw) * 0.5f, y + (h - 12) * 0.5f - 1, 12,
-              enabled ? Color{0.90f, 0.93f, 0.98f, 1.0f}
-                      : Color{0.35f, 0.38f, 0.45f, 1.0f},
+              enabled ? theme::on_dark
+                      : theme::hex(0x8A837E),
               label);
     return enabled && clicked && in.click_x >= x && in.click_x < x + w &&
            in.click_y >= y && in.click_y < y + h;
@@ -429,6 +426,27 @@ const char kNoteClass[] =
 const char kNoteNoPos[] =
     "Your own position cannot be read at the moment, so no distances are "
     "shown, and sorting by distance leaves the list in name order.";
+
+// What the DM button puts in front of a name, or null on a build of the game
+// that has no whisper command to paste.
+//
+// It was "!to " until the October 2026 build. That build moved the game's
+// chat commands to "/" and has none that whispers a player by name:
+// ChatBox.handleCommand knows /all /map /gr /group /p /party /r /s /say, and
+// processMessage sends any line that does not start with "/" as it stands. A
+// pasted "!to Somebody the thing you meant to say privately" would be said on
+// whatever channel is selected. So the button is off there rather than wrong,
+// and the two notes that explained it give way to one that says so.
+constexpr const char* kWhisperCmd = nullptr;
+
+const char kNoteNoDM[] =
+    "DM is off on this build of the game. It used to copy \"!to <name> \" for "
+    "pasting into the chat box, and the game no longer has that command: its "
+    "chat commands start with \"/\" now, none of them whispers a player by "
+    "name, and a line beginning \"!to\" is sent as ordinary chat on whichever "
+    "channel is selected. Copy still puts the name on the clipboard. Somebody "
+    "who whispers you is added to the game's own channel dropdown, and \"/r\" "
+    "selects them.";
 
 // The second half of this is the useful part, and it is nothing to do with
 // the host: processMessage only rewrites a line as "!<dropdown> <text>" when
@@ -680,16 +698,20 @@ void players_draw(const InputState& in, bool clicked, float x, float y,
         blocks.push_back(wrap(kNoteClass, 11, text_w));
         if (v.valid && !v.self_pos)
             blocks.push_back(wrap(kNoteNoPos, 11, text_w));
-        blocks.push_back(wrap(kNoteDM, 11, text_w));
-        blocks.push_back(wrap(kNoteDMChannel, 11, text_w));
+        if (kWhisperCmd) {
+            blocks.push_back(wrap(kNoteDM, 11, text_w));
+            blocks.push_back(wrap(kNoteDMChannel, 11, text_w));
+        } else {
+            blocks.push_back(wrap(kNoteNoDM, 11, text_w));
+        }
 
         float body_h = 0;
         for (const auto& b : blocks) body_h += b.size() * 14.0f + 5.0f;
         const float box_h = 6 + 19 + body_h + 2;
 
-        draw_rect(x, cy, w, box_h, {0.07f, 0.09f, 0.13f, 1.0f});
-        draw_rect_outline(x, cy, w, box_h, 1.0f, {0.16f, 0.18f, 0.24f, 1.0f});
-        draw_text(x + pad, cy + 6, 13, {0.92f, 0.95f, 1.0f, 1.0f},
+        draw_round_rect(x, cy, w, box_h, theme::btn_radius, theme::inner);
+        draw_rect_outline(x, cy, w, box_h, 1.0f, theme::body_rim);
+        draw_text(x + pad, cy + 6, 13, theme::ink,
                   "Players this client can see");
         float ty = cy + 25;
         for (const auto& b : blocks) {
@@ -762,7 +784,7 @@ void players_draw(const InputState& in, bool clicked, float x, float y,
             // takes a sentence, and the overlay cannot clip - an unwrapped
             // line would simply be painted past the window's edge.
             for (const auto& s : wrap(g_toast.c_str(), 12, w - pad * 2)) {
-                draw_text(x, cy, 12, {0.70f, 0.82f, 0.60f, 1.0f}, s.c_str());
+                draw_text(x, cy, 12, theme::good_ink, s.c_str());
                 cy += 15;
             }
             cy += 3;
@@ -875,9 +897,9 @@ void players_draw(const InputState& in, bool clicked, float x, float y,
                          in.mouse_y >= ry && in.mouse_y < ry + row_h - 2;
 
         draw_rect(x, ry, w, row_h - 2,
-                  r.me ? Color{0.13f, 0.22f, 0.32f, 1.0f}
-                       : (hot ? Color{0.11f, 0.13f, 0.19f, 1.0f}
-                              : Color{0.07f, 0.08f, 0.12f, 1.0f}));
+                  r.me ? theme::hex(0xD8BFB0)
+                       : (hot ? theme::hex(0xDEC5B8)
+                              : theme::body));
         // Two markers, and they are different things: the accent bar is you,
         // the green bar is somebody in your party.
         if (r.me)
@@ -933,14 +955,14 @@ void players_draw(const InputState& in, bool clicked, float x, float y,
         // edge itself is the column geometry above, so the header sits over
         // the numbers it heads however the window is sized.
         draw_text(cx_dist_end - dw, ry + 7, 12,
-                  shown ? Color{0.58f, 0.64f, 0.74f, 1.0f} : kFaint, dist);
+                  shown ? theme::ink_soft : kFaint, dist);
 
         // Both actions on a row end at the clipboard. Copying text is not a
         // call into the game; inviting somebody would be, so there is no
         // button for it.
         const float bw = 58, bh = 20;
         if (button(in, clicked, x + w - 10 - bw, ry + 4, bw, bh, "Copy",
-                   !r.name.empty(), {0.20f, 0.34f, 0.50f, 1.0f})) {
+                   !r.name.empty(), theme::button_hot)) {
             if (clipboard_put(r.name))
                 toast("Copied '%s'.", r.name.c_str());
             else
@@ -958,12 +980,17 @@ void players_draw(const InputState& in, bool clicked, float x, float y,
         // Disabled on your own row. Your own name is in the layer's player
         // list like everybody else's, so nothing would stop the command
         // resolving - it is just not a thing anyone means to paste.
+        //
+        // And disabled on every row when the build has no such command - see
+        // kWhisperCmd.
         const float dmw = 36;
         if (button(in, clicked, x + w - 16 - bw - dmw, ry + 4, dmw, bh, "DM",
-                   !r.name.empty() && !r.me, {0.20f, 0.34f, 0.50f, 1.0f})) {
-            if (clipboard_put("!to " + r.name + " "))
-                toast("Copied '!to %s ' - paste it into the game's chat box "
-                      "and type your message after it.", r.name.c_str());
+                   kWhisperCmd && !r.name.empty() && !r.me,
+                   theme::button_hot)) {
+            if (clipboard_put(std::string(kWhisperCmd) + r.name + " "))
+                toast("Copied '%s%s ' - paste it into the game's chat box "
+                      "and type your message after it.", kWhisperCmd,
+                      r.name.c_str());
             else
                 toast("Could not write to the clipboard.");
         }
@@ -1025,10 +1052,10 @@ void players_draw(const InputState& in, bool clicked, float x, float y,
 
     if (max_scroll > 0) {
         const float tx = x + w - 4;
-        draw_rect(tx, list_y, 4, list_h, {0.10f, 0.11f, 0.16f, 1.0f});
+        draw_rect(tx, list_y, 4, list_h, theme::inner);
         const float th = list_h * (list_h / total_h);
         draw_rect(tx, list_y + (list_h - th) * (g_scroll / max_scroll), 4, th,
-                  {0.30f, 0.38f, 0.52f, 1.0f});
+                  theme::button);
     }
 }
 

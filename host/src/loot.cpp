@@ -20,6 +20,7 @@
 #include "input.h"
 #include "loot.h"
 #include "overlay.h"
+#include "theme.h"
 
 namespace fmk {
 
@@ -369,8 +370,8 @@ void loot_draw(float screen_w, float screen_h) {
     // Frameless over the world; the panel and its controls appear with the
     // atlas window, which is also when it can be moved.
     if (holding) {
-        draw_rect(x, y, w, h, {0.05f, 0.06f, 0.09f, 0.85f});
-        draw_rect_outline(x, y, w, h, 1.0f, {0.35f, 0.75f, 1.0f, 0.8f});
+        draw_rect(x, y, w, h, theme::hex(0x29241F, 0.85f));
+        draw_rect_outline(x, y, w, h, 1.0f, theme::hex(0xDDA14D, 0.8f));
     }
 
     float yy = y + pad;
@@ -380,8 +381,8 @@ void loot_draw(float screen_w, float screen_h) {
 
         // A dark plate behind each line, so white text stays readable over
         // snow, sand and a lit spell alike.
-        draw_rect(x + 2, yy - 2, w - 4, row_h - 2, {0.03f, 0.04f, 0.06f,
-                                                    0.55f * a});
+        draw_rect(x + 2, yy - 2, w - 4, row_h - 2,
+                  theme::hex(0x1E1915, 0.55f * a));
         if (e.kind == kItem) {
             const Color rc = atlas_ui_rarity_color(e.rarity);
             draw_rect(x + 2, yy - 2, 2.5f, row_h - 2, {rc.r, rc.g, rc.b, a});
@@ -393,21 +394,26 @@ void loot_draw(float screen_w, float screen_h) {
             tx += icon + 6;
         } else {
             // Non-items get a tinted pip so the column still lines up.
-            const Color c = e.kind == kLevel ? Color{1.0f, 0.82f, 0.35f, a}
-                          : e.kind == kExp   ? Color{0.55f, 0.80f, 1.0f, a}
-                                             : Color{0.95f, 0.78f, 0.35f, a};
+            // @color-warning for a level, @color-buff for experience and
+            // the UI's own gold for currency - all three chosen off the dark
+            // ramp this feed sits on rather than off the text colours, which
+            // the game only ever prints on parchment.
+            const Color c =
+                e.kind == kLevel ? theme::hex(0xF7B72E, a)
+              : e.kind == kExp   ? theme::hex(0x5AEAFF, a)
+                                 : theme::hex(0xDDA14D, a);
             draw_rect(tx + 5, yy + 5, 10, 10, c);
             tx += icon + 6;
         }
 
         Color name_col = e.kind == kItem ? atlas_ui_rarity_color(e.rarity)
-                                         : Color{0.94f, 0.96f, 1.0f, 1.0f};
+                                         : theme::hud_ink;
         name_col.a = a;
         draw_text(tx, yy + 2, name_sz, name_col, e.text.c_str());
 
         if (!e.sub.empty()) {
             const float nw = measure_text(name_sz, e.text.c_str());
-            draw_text(tx + nw + 8, yy + 4, sub_sz, {0.55f, 0.60f, 0.70f, a},
+            draw_text(tx + nw + 8, yy + 4, sub_sz, theme::hex(0xB79882, a),
                       e.sub.c_str());
         }
         if (e.count > 1) {
@@ -415,7 +421,7 @@ void loot_draw(float screen_w, float screen_h) {
             _snprintf_s(cnt, sizeof(cnt), _TRUNCATE, "x%d", e.count);
             const float cw = measure_text(name_sz, cnt);
             draw_text(x + w - pad - cw, yy + 2, name_sz,
-                      {0.98f, 0.92f, 0.62f, a}, cnt);
+                      theme::hex(0xF1DE98, a), cnt);
         }
         yy += row_h;
     }
@@ -430,9 +436,9 @@ void loot_draw(float screen_w, float screen_h) {
         const float bx = x + w - pad - bw, by = y + h - bh - 5;
         const bool hot = in.mouse_x >= bx && in.mouse_x < bx + bw &&
                          in.mouse_y >= by && in.mouse_y < by + bh;
-        draw_rect(bx, by, bw, bh, hot ? Color{0.20f, 0.24f, 0.32f, 1.0f}
-                                      : Color{0.12f, 0.14f, 0.20f, 1.0f});
-        draw_text(bx + 8, by + 2, 11, {0.75f, 0.80f, 0.88f, 1.0f}, label);
+        draw_round_rect(bx, by, bw, bh, theme::tip_radius,
+                        hot ? theme::hud_rim : theme::hud_well);
+        draw_text(bx + 8, by + 2, 11, theme::hud_dim, label);
         if (clicked && in.click_x >= bx && in.click_x < bx + bw &&
             in.click_y >= by && in.click_y < by + bh) {
             InterlockedExchange(&g_enabled, on ? 0 : 1);
@@ -445,7 +451,7 @@ void loot_draw(float screen_w, float screen_h) {
             host_log("loot: feed %s", on ? "off" : "on");
         }
         if (lines.empty()) {
-            draw_text(x + pad, y + pad + 2, 12, {0.45f, 0.50f, 0.60f, 1.0f},
+            draw_text(x + pad, y + pad + 2, 12, theme::hud_faint,
                       on ? "Recent loot appears here."
                          : "Feed is off - nothing is being watched.");
         }
